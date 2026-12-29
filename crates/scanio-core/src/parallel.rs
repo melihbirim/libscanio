@@ -513,10 +513,14 @@ pub fn scan_columns(
     }
 }
 
+/// The most one worker of [`group_by`] reads before the sums are made.
+const GROUP_BLOCK: u64 = 8 * 1024 * 1024;
+
 /// [`crate::group_by`] for a whole CSV file.
 ///
 /// Workers only split and parse. The sums are made in file order on one thread,
-/// so they are bit for bit the sums of a sequential scan.
+/// so they are bit for bit the sums of a sequential scan. That happens after
+/// every block, so memory does not grow with the file, only with the groups.
 pub fn group_by(
     path: impl AsRef<Path>,
     delimiter: u8,
@@ -529,9 +533,23 @@ pub fn group_by(
     if start >= file.size {
         return Ok(Groups::default());
     }
-    let ranges = file.split_lines(start, thread_count(threads, file.size - start))?;
-    // Per worker: its groups, and for each row the group and the value.
-    let parts = run(ranges, |range| {
+    let threads = thread_count(threads, file.size - start);
+    // Smaller blocks for a small file, so that every thread has one.
+    let block = GROUP_BLOCK.min((file.size - start).div_ceil(threads as u64));
+    group_blocks(&file, start, delimiter, group_column, agg_column, threads, block)
+}
+
+fn group_blocks(
+    file: &SharedFile,
+    start: u64,
+    delimiter: u8,
+    group_column: usize,
+    agg_column: usize,
+    threads: usize,
+    block: u64,
+) -> Result<Groups> {
+    // One block: its groups, and for each row the group and the value.
+    let read_block = |range| {
         let mut fields = Fields::default();
         let mut groups = Groups::default();
         let mut values: Vec<(u32, f64)> = Vec::new();
@@ -547,13 +565,22 @@ pub fn group_by(
             Ok(())
         })?;
         Ok((groups, values))
-    })?;
+    };
 
     let mut total = Groups::default();
-    for (groups, values) in all(parts)? {
-        let positions: Vec<usize> = groups.entries().iter().map(|(key, _)| total.position(key)).collect();
-        for (group, v) in values {
-            total.add(positions[group as usize], v);
+    let mut from = start;
+    while from < file.size {
+        let mut ranges = Vec::with_capacity(threads);
+        while ranges.len() < threads && from < file.size {
+            let end = file.after_next_newline(from + block)?;
+            ranges.push(Range { start: from, end });
+            from = end;
+        }
+        for (groups, values) in all(run(ranges, read_block)?)? {
+            let positions: Vec<usize> = groups.entries().iter().map(|(key, _)| total.position(key)).collect();
+            for (group, v) in values {
+                total.add(positions[group as usize], v);
+            }
         }
     }
     Ok(total)
@@ -562,6 +589,32 @@ pub fn group_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_by_in_blocks_is_the_sequential_group_by() {
+        let mut text = String::from("key,value\n");
+        for i in 0..3000u32 {
+            // Sums of these depend on the order they are added in.
+            let value = f64::from(i % 97) * 0.1 + 1e15 * f64::from(i % 5);
+            text += &format!("k{},{}\n", i * i % 41, if i % 50 == 0 { "text".into() } else { value.to_string() });
+        }
+        text.pop();
+        let path = std::env::temp_dir().join(format!("scanio_group_blocks_{}.csv", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let bits = |g: Groups| -> Vec<_> {
+            g.into_entries().into_iter().map(|(k, a)| (k, a.count, a.sum.to_bits(), a.min.map(f64::to_bits), a.max.map(f64::to_bits))).collect()
+        };
+        let mut q = crate::Query::from_bytes(text.as_bytes(), Format::Csv, Default::default()).unwrap();
+        let want = bits(crate::group_by(&mut q, 0, 1).unwrap());
+        let file = SharedFile::open(&path).unwrap();
+        for threads in [1, 2, 3, 8] {
+            for block in [0, 1, 9, 100, 4096, 1 << 20] {
+                let got = group_blocks(&file, 10, b',', 0, 1, threads, block).unwrap();
+                assert_eq!(bits(got), want, "{threads} threads, blocks of {block}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn small_inputs_use_one_thread() {

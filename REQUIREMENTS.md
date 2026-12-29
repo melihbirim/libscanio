@@ -36,6 +36,7 @@ New features, new formats, changed defaults.
 - JSON `null` is always an empty value. Zig returned the text `null` when the keys came in header order, so a filter could find rows that its count missed.
 - A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects nested more than 1024 deep are rejected.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
+- `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.
 - Running out of memory ends the process. Zig returned an `OutOfMemory` error.
 
 ## Open questions
