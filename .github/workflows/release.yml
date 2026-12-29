@@ -57,11 +57,11 @@ jobs:
             name: linux-aarch64
             library: libscanio.so
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             name: macos-x86_64
             library: libscanio.dylib
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             name: macos-aarch64
             library: libscanio.dylib
           - target: x86_64-pc-windows-msvc

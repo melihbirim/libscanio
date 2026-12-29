@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-14, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +61,7 @@ jobs:
           - os: windows-latest
             # No dependency on the Visual C++ runtime.
             rustflags: -C target-feature=+crt-static
-          - os: macos-14
+          - os: macos-15
           - os: macos-15-intel
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
