@@ -5,7 +5,7 @@ same machine. Every engine gave the same answer to every query below; a query
 whose answers differ gets no numbers.
 
 **Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.80 GHz), 15 GB RAM.
-**Versions:** Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2, libscanio 0.3.0.
+**Versions:** Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2, libscanio on the way to 1.0 (Rust).
 **Data:** [NYC taxi trips](https://blobs.duckdb.org/data/nyc-taxi-dataset/), 51 columns, CSV.
 
 ## 1M rows, 425 MB

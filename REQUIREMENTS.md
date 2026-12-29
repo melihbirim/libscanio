@@ -1,10 +1,24 @@
 # Requirements
 
-## Current priority: rewrite in Rust
+## Current priority: 1.0
 
-Replace the Zig implementation with Rust. Correctness first, then speed.
+One well tested release instead of several small ones. No date.
 
-Status: the Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history. Next: a parallel top K (`topk` runs on one thread).
+The Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history.
+
+### Before 1.0
+
+- [ ] `group_by` without a filter is right on JSON files.
+- [ ] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
+- [ ] NDJSON in `bench/compare.py`, against the same engines.
+- [ ] Every core for `topk`, and for the JSON queries that use one thread.
+- [ ] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
+
+Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
+
+## The rewrite in Rust
+
+Correctness first, then speed.
 
 ### Must hold
 
@@ -12,10 +26,6 @@ Status: the Rust version has replaced Zig in this repository. The last Zig versi
 2. Output is identical to the Zig version (0.2.2), including error names, except for the differences listed below.
 3. Time and peak memory are no worse than the Zig version on the same machine.
 4. Memory stays bounded: files are read in chunks, never mapped or loaded whole.
-
-### Not goals
-
-New features, new formats, changed defaults.
 
 ## Decisions
 
@@ -36,9 +46,11 @@ New features, new formats, changed defaults.
 - JSON `null` is always an empty value. Zig returned the text `null` when the keys came in header order, so a filter could find rows that its count missed.
 - A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects nested more than 1024 deep are rejected.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
+- `GROUP BY` without a filter works on JSON. Zig read the JSON as CSV and returned wrong groups.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.
 - Running out of memory ends the process. Zig returned an `OutOfMemory` error.
 
 ## Open questions
 
 - In the Node.js package, an argument of the wrong type (`where: 5`) is treated as missing. Kept as it was. Should it be an error?
+- Blank and broken NDJSON lines: `scan` stops with an error, `scan_array` and a filtered `count` skip them without a word, and a plain `count` counts them. Which one is right?
