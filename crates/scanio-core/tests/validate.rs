@@ -1,0 +1,226 @@
+//! Validation rules, reports and routing rows to files.
+
+mod common;
+
+use common::{strings, TempFile};
+use scanio_core::ErrorKind::*;
+use scanio_core::Format::{self, Csv, Ndjson};
+use scanio_core::{read_validated_rows, validate_to_files, BatchOptions, Error, ErrorKind, Report, Validator};
+
+fn open(text: &str, format: Format, schema: &str) -> Validator {
+    Validator::from_bytes(text, format, schema.as_bytes()).unwrap()
+}
+
+fn report(text: &str, schema: &str) -> Report {
+    open(text, Csv, schema).report(100).unwrap()
+}
+
+/// Row, kind and value of each error.
+fn errors(text: &str, schema: &str) -> Vec<(u64, ErrorKind, String)> {
+    let value = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+    report(text, schema).errors.iter().map(|e| (e.row, e.error.kind, value(&e.value))).collect()
+}
+
+/// Whether one value passes `rule`.
+fn passes(rule: &str, value: &str) -> bool {
+    errors(&format!("v\n\"{value}\"\n"), &format!("{{\"v\":{rule}}}")).is_empty()
+}
+
+fn found(list: &[(u64, ErrorKind, &str)]) -> Vec<(u64, ErrorKind, String)> {
+    list.iter().map(|(r, k, v)| (*r, *k, v.to_string())).collect()
+}
+
+#[test]
+fn a_clean_file() {
+    let r = report("id,amount\n1,10\n2,20\n", r#"{"id":{"type":"integer","required":true},"amount":{"min":0}}"#);
+    assert_eq!((r.rows_total(), r.rows_valid, r.rows_invalid, r.errors_total), (2, 2, 0, 0));
+    assert!(!r.truncated());
+}
+
+#[test]
+fn each_rule_has_its_own_kind() {
+    let text = "id,amount,status,code\nabc,5,new,XY\n2,-1,new,XY\n3,5,bogus,XY\n4,5,new,TOOLONG\n5,5,new,\n6,99,new,X\n";
+    let schema = r#"{"id":{"type":"integer"},"amount":{"type":"float","min":0,"max":50},
+        "status":{"one_of":["new","paid"]},"code":{"required":true,"min_len":2,"max_len":4}}"#;
+    assert_eq!(
+        errors(text, schema),
+        found(&[
+            (1, BadType, "abc"),
+            (2, BelowMin, "-1"),
+            (3, NotInSet, "bogus"),
+            (4, TooLong, "TOOLONG"),
+            (5, MissingRequired, ""),
+            (6, AboveMax, "99"),
+            (6, TooShort, "X"),
+        ])
+    );
+}
+
+#[test]
+fn blank_values_are_missing_values() {
+    // Not an error for each rule of a column that is allowed to be empty.
+    let text = "id,note\n1,\n2,   \n3,hello\n";
+    assert_eq!(errors(text, r#"{"note":{"type":"integer","min_len":3}}"#), found(&[(3, BadType, "hello")]));
+    assert_eq!(errors("n\n   \nBob\n\"\"\n", r#"{"n":{"required":true}}"#).len(), 2);
+}
+
+#[test]
+fn rows_of_the_wrong_length_are_one_error() {
+    let r = report("a,b,c\n1,2,3\n4,5\n6,7,8,9\n", r#"{"a":{"required":true},"c":{"required":true}}"#);
+    assert_eq!((r.rows_total(), r.rows_valid, r.errors_total), (3, 1, 2));
+    assert_eq!(r.errors.iter().map(|e| (e.error.column, e.error.kind)).collect::<Vec<_>>(), [
+        (None, TooFewFields),
+        (None, TooManyFields)
+    ]);
+    assert_eq!(&r.counts[..2], [1, 1]);
+}
+
+#[test]
+fn reports_are_capped_but_count_everything() {
+    let text = "id\n".to_string() + &"nope\n".repeat(5000);
+    let r = open(&text, Csv, r#"{"id":{"type":"integer"}}"#).report(10).unwrap();
+    assert_eq!((r.errors.len(), r.errors_total, r.rows_invalid), (10, 5000, 5000));
+    assert_eq!(r.errors.last().unwrap().row, 10);
+    assert_eq!(r.counts[BadType as usize], 5000);
+    assert!(r.truncated());
+}
+
+#[test]
+fn types() {
+    for (kind, good, bad) in [
+        ("integer", &["42", "-42", "+42", " 7 "][..], &["4.2", "1e3", "-", "0x10", "1 2"][..]),
+        ("float", &["1e3", "-0.5", "7", " 7 "], &["nan", "inf", "x", "1,5"]),
+        ("boolean", &["TRUE", "false", "True"], &["1", "yes", "t"]),
+        (
+            "datetime",
+            &[
+                "2024-01-31",
+                "2024-02-29",
+                "2000-02-29",
+                "2024-01-31T12:30:00Z",
+                "2024-01-31 12:30",
+                "2024-01-31T12:30:00.123+02:00",
+                "2024-12-31T23:59:60Z",
+            ],
+            &[
+                "2024-13-01",
+                "2024-01-32",
+                "2023-02-29",
+                "1900-02-29",
+                "2024-04-31",
+                "2024-00-01",
+                "2024-01-00",
+                "31/01/2024",
+                "2024-01-31T99:00",
+                "2024-01-31T12:60",
+                "2024-01-31T12:30:61",
+                "2024-01-31T12:30:00+24:00",
+                "2024-01-31Tnonsense",
+                "2024-1-31",
+            ],
+        ),
+    ] {
+        let rule = format!("{{\"type\":\"{kind}\"}}");
+        for v in good {
+            assert!(passes(&rule, v), "{v:?} is a {kind}");
+        }
+        for v in bad {
+            assert!(!passes(&rule, v), "{v:?} is not a {kind}");
+        }
+    }
+}
+
+#[test]
+fn ranges_lengths_and_sets() {
+    let range = r#"{"min":10,"max":100}"#;
+    assert!(passes(range, "10") && passes(range, " 100 ") && !passes(range, "9.99") && !passes(range, "100.1"));
+    assert_eq!(errors("n\nxyz\n", &format!("{{\"n\":{range}}}")), found(&[(1, BadType, "xyz")]));
+    // Characters, not bytes.
+    assert!(passes(r#"{"max_len":6}"#, "Zürich") && !passes(r#"{"max_len":5}"#, "Zürich"));
+    assert!(passes(r#"{"one_of":[1,"x, y"]}"#, "1") && passes(r#"{"one_of":[1,"x, y"]}"#, "x, y"));
+    assert!(!passes(r#"{"one_of":[1,2]}"#, "9"));
+    let many: Vec<String> = (0..500).map(|i| format!("\"v{i}\"")).collect();
+    let many = format!("{{\"one_of\":[{}]}}", many.join(","));
+    assert!(passes(&many, "v0") && passes(&many, "v499") && !passes(&many, "v500"));
+}
+
+#[test]
+fn schemas_that_would_check_nothing_are_errors() {
+    let open = |schema: &str| Validator::from_bytes("id,name\n1,x\n", Csv, schema.as_bytes()).err();
+    assert_eq!(open(r#"{"nope":{"required":true}}"#), Some(Error::UnknownColumn));
+    for schema in [r#"{"id":{"requred":true}}"#, r#"{"id":{"type":"intger"}}"#, "not json", "[]", ""] {
+        assert_eq!(open(schema), Some(Error::BadSchema), "{schema}");
+    }
+    assert_eq!(open("{}"), None);
+}
+
+#[test]
+fn streaming() {
+    let mut v = open("id,amount\n1,10\n2,oops\n3,30\n", Csv, r#"{"amount":{"type":"float"}}"#);
+    let mut seen = Vec::new();
+    while v.advance().unwrap() {
+        seen.push((v.row_number(), strings(v.row()).join("|"), v.errors().len()));
+    }
+    assert_eq!(seen, [(1, "1|10".into(), 0), (2, "2|oops".into(), 1), (3, "3|30".into(), 0)]);
+    assert_eq!((v.rows_valid(), v.rows_invalid()), (2, 1));
+    // A report covers the whole file or nothing.
+    let mut started = open("a\n1\n2\n", Csv, "{}");
+    started.advance().unwrap();
+    assert_eq!(started.report(1).err(), Some(Error::ValidatorAlreadyStarted));
+}
+
+#[test]
+fn json_rows_follow_the_same_rules() {
+    let text = "{\"id\": 1, \"amount\": 10}\n{\"id\": 2, \"amount\": \"oops\"}\n";
+    let r = open(text, Ndjson, r#"{"amount":{"type":"float"}}"#).report(9).unwrap();
+    assert_eq!((r.rows_total(), r.rows_invalid, r.errors[0].error.kind), (2, 1, BadType));
+}
+
+#[test]
+fn json_output() {
+    let json = |text: &str, schema: &str| {
+        let mut out = Vec::new();
+        report(text, schema).write_json(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(
+        json("id,amount\n1,10\nx,20\n", r#"{"id":{"type":"integer"}}"#),
+        concat!(
+            r#"{"rows_total":2,"rows_valid":1,"rows_invalid":1,"errors_total":1,"truncated":false,"counts":{"bad_type":1},"#,
+            r#""errors":[{"row":2,"column":0,"column_name":"id","rule":"bad_type","value":"x"}]}"#
+        )
+    );
+    assert!(json("a,b\n1\n", "{}").contains(r#""column":null"#));
+
+    let mut v = open("a\n1\nx\n", Csv, r#"{"a":{"type":"integer"}}"#);
+    let batch = read_validated_rows(&mut v, BatchOptions::default()).unwrap().unwrap();
+    assert_eq!(
+        String::from_utf8(batch).unwrap(),
+        concat!(
+            r#"[{"number":1,"values":["1"]},"#,
+            r#"{"number":2,"values":["x"],"errors":[{"row":2,"column":0,"column_name":"a","rule":"bad_type","value":"x"}]}]"#
+        )
+    );
+}
+
+#[test]
+fn routing_to_files() {
+    let schema = br#"{"a":{"type":"integer"}}"#;
+    let source = TempFile::new(".csv", "a,b\n1,\"x,y\"\nz,2\n3,4\n");
+    let (good, bad) = (TempFile::unwritten(".good.csv"), TempFile::unwritten(".bad.jsonl"));
+    let run = |source: &TempFile| validate_to_files(&source.0, schema, &good.0, &bad.0);
+    let stats = run(&source).unwrap();
+    assert_eq!((stats.rows_total, stats.rows_valid, stats.rows_invalid, stats.errors_total), (3, 2, 1, 1));
+    assert_eq!(std::fs::read_to_string(&good).unwrap(), "a,b\r\n1,\"x,y\"\r\n3,4\r\n");
+    assert!(std::fs::read_to_string(&bad).unwrap().starts_with(r#"{"values":["z","2"],"errors":["#));
+
+    // Existing files are never overwritten.
+    assert!(run(&source).is_err());
+    assert_eq!(std::fs::read_to_string(&good).unwrap(), "a,b\r\n1,\"x,y\"\r\n3,4\r\n");
+
+    // A failed run leaves nothing behind.
+    std::fs::remove_file(&good).unwrap();
+    std::fs::remove_file(&bad).unwrap();
+    assert_eq!(run(&TempFile::new(".csv", "a,b\n1,2\n3,\"4\n")).err(), Some(Error::UnterminatedQuote));
+    assert!(!good.0.exists() && !bad.0.exists());
+}

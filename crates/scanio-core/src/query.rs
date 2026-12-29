@@ -45,6 +45,13 @@ impl Operand {
         }
         field.cmp(&self.text)
     }
+
+    /// `compare(field).is_eq()`, but most different texts already differ in
+    /// length.
+    #[inline]
+    fn equals(&self, field: &[u8]) -> bool {
+        if self.number.is_some() { self.compare(field).is_eq() } else { field == self.text }
+    }
 }
 
 /// One condition on one column. A row without the column does not match.
@@ -71,18 +78,15 @@ impl Predicate {
 
     #[inline]
     fn accepts(&self, field: &[u8]) -> bool {
-        if self.op == Op::In {
-            return self.operands.iter().any(|o| o.compare(field).is_eq());
-        }
         let Some(operand) = self.operands.first() else { return false };
-        let order = operand.compare(field);
         match self.op {
-            Op::Eq | Op::In => order.is_eq(),
-            Op::Neq => order.is_ne(),
-            Op::Gt => order.is_gt(),
-            Op::Gte => order.is_ge(),
-            Op::Lt => order.is_lt(),
-            Op::Lte => order.is_le(),
+            Op::Eq => operand.equals(field),
+            Op::Neq => !operand.equals(field),
+            Op::In => self.operands.iter().any(|o| o.equals(field)),
+            Op::Gt => operand.compare(field).is_gt(),
+            Op::Gte => operand.compare(field).is_ge(),
+            Op::Lt => operand.compare(field).is_lt(),
+            Op::Lte => operand.compare(field).is_le(),
         }
     }
 }
