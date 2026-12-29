@@ -15,8 +15,8 @@ use crate::number::parse_unsigned;
 use crate::reader::ObjectScan;
 use crate::row::{Row, Span};
 
-/// An object with this many structural characters or more is rejected.
-const MAX_STRUCTURAL: usize = 4096;
+/// Objects nested deeper than this are rejected: each level is a recursive call.
+const MAX_DEPTH: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum Value {
@@ -113,13 +113,15 @@ impl JsonFields {
                 b'{' | b'[' => return None,
                 _ => {
                     let start = pos;
-                    while !matches!(line.get(pos), None | Some(b',' | b'}' | b' ')) {
+                    // White space other than a space is left to `read`.
+                    while !matches!(line.get(pos), None | Some(b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)) {
                         pos += 1;
                     }
                     if pos == start {
                         return None;
                     }
-                    self.spans.push(Span::line(start, pos));
+                    let null = line[start..pos] == *b"null";
+                    self.spans.push(if null { Span::EMPTY } else { Span::line(start, pos) });
                 }
             }
         }
@@ -134,7 +136,7 @@ impl JsonFields {
         }
     }
 
-    /// Reads any object. Columns it does not have are empty.
+    /// Reads any object. Columns it does not have are empty, and so is `null`.
     pub(crate) fn read(&mut self, line: &[u8], header: &JsonHeader, want: usize, nested: Nested) -> Result<()> {
         self.parsed.parse(line)?;
         self.spans.clear();
@@ -191,16 +193,18 @@ impl Parsed {
     }
 
     fn parse(&mut self, line: &[u8]) -> Result<()> {
+        self.parse_at(line, 1)
+    }
+
+    fn parse_at(&mut self, line: &[u8], depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
         self.fields.clear();
         self.decoded.clear();
         let first = next_structural(line, 0);
         if first.map(|p| line[p]) != Some(b'{') {
             return Err(Error::InvalidJSON);
-        }
-        if line.len() >= MAX_STRUCTURAL
-            && line.iter().filter(|&&c| is_structural(c)).nth(MAX_STRUCTURAL - 1).is_some()
-        {
-            return Err(Error::TooManyTokens);
         }
         let mut pos = first.unwrap_or(0) + 1;
         loop {
@@ -219,13 +223,13 @@ impl Parsed {
             let colon = next_structural(line, key_end + 1);
             let colon = colon.filter(|&p| line[p] == b':').ok_or(Error::ExpectedColon)?;
             let value;
-            (value, pos) = self.value(line, colon)?;
+            (value, pos) = self.value(line, colon, depth)?;
             self.fields.push(Field { key, value });
         }
     }
 
     /// Returns the value and where to go on after it.
-    fn value(&mut self, line: &[u8], colon: usize) -> Result<(Value, usize)> {
+    fn value(&mut self, line: &[u8], colon: usize, depth: usize) -> Result<(Value, usize)> {
         let at = next_structural(line, colon + 1).ok_or(Error::UnexpectedEnd)?;
         match line[at] {
             b'"' => {
@@ -236,12 +240,12 @@ impl Parsed {
                 let mut scan = ObjectScan::default();
                 scan.start();
                 let end = at + 1 + scan.find_end(&line[at + 1..]).ok_or(Error::UnexpectedEnd)?;
-                Parsed::default().parse(&line[at..end])?;
+                Parsed::default().parse_at(&line[at..end], depth + 1)?;
                 Ok((Value::Nested, end))
             }
             b'[' => {
                 let end = array_end(line, at).ok_or(Error::UnexpectedEnd)?;
-                check_array(&line[at + 1..end - 1])?;
+                check_array(&line[at + 1..end - 1], depth)?;
                 Ok((Value::Nested, end))
             }
             b',' | b'}' => {
@@ -310,7 +314,7 @@ fn array_end(line: &[u8], open: usize) -> Option<usize> {
 }
 
 /// Array values are never returned, but a malformed one fails the record.
-fn check_array(content: &[u8]) -> Result<()> {
+fn check_array(content: &[u8], depth_outside: usize) -> Result<()> {
     let (mut start, mut depth, mut in_string) = (0, 0i64, false);
     for (i, &c) in content.iter().enumerate() {
         if c == b'"' && (i == 0 || content[i - 1] != b'\\') {
@@ -326,16 +330,16 @@ fn check_array(content: &[u8]) -> Result<()> {
         }
         let separator = c == b',' && depth == 0;
         if separator || i == content.len() - 1 {
-            check_element(trim(&content[start..if separator { i } else { i + 1 }], b" \t\r\n"))?;
+            check_element(trim(&content[start..if separator { i } else { i + 1 }], b" \t\r\n"), depth_outside)?;
             start = i + 1;
         }
     }
     Ok(())
 }
 
-fn check_element(element: &[u8]) -> Result<()> {
+fn check_element(element: &[u8], depth: usize) -> Result<()> {
     match element {
-        [b'{', ..] => Parsed::default().parse(element),
+        [b'{', ..] => Parsed::default().parse_at(element, depth + 1),
         [b'"', raw @ .., b'"'] => decode_string(raw, &mut Vec::new()),
         [b'"', ..] => Err(Error::MalformedString),
         _ => Ok(()),
@@ -476,7 +480,7 @@ mod tests {
 
     #[test]
     fn in_order_reads_what_the_general_reader_reads() {
-        for line in [r#"{"a":"x","b":2}"#, r#"{ "a" : 1 , "b" : "a long string value, past sixteen" }"#, r#"{"a":true,"b":"","c":[1]}"#] {
+        for line in [r#"{"a":"x","b":2}"#, r#"{ "a" : 1 , "b" : "a long string value, past sixteen" }"#, r#"{"a":true,"b":"","c":[1]}"#, r#"{"a":null,"b": null }"#, r#"{"a":"null","b":nullx}"#, "{\"a\":1,\"b\":null\t}"] {
             assert_eq!(in_order(AB, line), Some(read(AB, line).unwrap()), "{line}");
         }
     }
@@ -492,6 +496,8 @@ mod tests {
             r#"{"a":1,"b":2,"c":"#,
             r#"{"a":,"b":2}"#,
             r#"{"aa":1,"b":2}"#,
+            "{\"a\":null\t,\"b\":2}",
+            "{\"a\":1,\"b\":2\n}",
             "",
         ] {
             assert_eq!(in_order(AB, line), None, "{line}");
@@ -500,10 +506,21 @@ mod tests {
     }
 
     #[test]
-    fn too_many_structural_characters() {
-        let object = |n: usize| format!("{{{}}}", vec![r#""k":1"#; n].join(","));
-        // Each field has four structural characters, less one comma, plus two braces.
-        assert!(read(AB, &object(1023)).is_ok());
-        assert_eq!(read(AB, &object(1024)), Err(Error::TooManyTokens));
+    fn objects_can_have_any_number_of_fields() {
+        let object = format!("{{{},\"b\":2}}", vec![r#""k":1"#; 100_000].join(","));
+        assert_eq!(read(AB, &object).unwrap(), ["", "2"]);
+    }
+
+    #[test]
+    fn nesting_has_a_limit() {
+        let nest = |open: &str, close: &str, n: usize| format!("{{\"z\":{}1{}}}", open.repeat(n), close.repeat(n));
+        for (open, close) in [(r#"{"z":"#, "}"), (r#"[{"z":"#, "}]")] {
+            assert!(read(AB, &nest(open, close, MAX_DEPTH - 1)).is_ok());
+            assert_eq!(read(AB, &nest(open, close, MAX_DEPTH)), Err(Error::TooDeep));
+            // Much deeper must fail too, not overflow the stack.
+            assert_eq!(read(AB, &nest(open, close, 20_000)), Err(Error::TooDeep));
+        }
+        // Arrays alone do not recurse.
+        assert!(read(AB, &nest("[", "]", 100_000)).is_ok());
     }
 }

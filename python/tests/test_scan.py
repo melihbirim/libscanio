@@ -221,6 +221,20 @@ try:
     agg_nd = libscanio.aggregate(ND, "revenue")
     check("ndjson: aggregate sum", agg_nd["sum"], 4500.0)
 
+    # null is empty wherever the key stands, and every call agrees on it.
+    null_rows = ['{"a":1,"b":"x"}', '{"a":null,"b":"x"}', '{"b":"x","a":null}', '{"a":"null","b":"x"}']
+    for ext, text in ((".ndjson", "\n".join(null_rows)), (".json", "[" + ",\n".join(null_rows) + "]")):
+        with tempfile.TemporaryDirectory() as null_dir:
+            null_path = os.path.join(null_dir, "nulls" + ext)
+            with open(null_path, "w") as f:
+                f.write(text)
+            check(f"null {ext}: scan", [r["a"] for r in libscanio.scan(null_path)], ["1", "", "", "null"])
+            check(f"null {ext}: scan_array", libscanio.scan_array(null_path), [("1", "x"), ("", "x"), ("", "x"), ("null", "x")])
+            for value, n in (("null", 1), ("1", 1)):
+                check(f"null {ext}: a = {value}, count and scan agree",
+                      (libscanio.count(null_path, where=f"a = {value}"), len(libscanio.scan_array(null_path, where=f"a = {value}"))), (n, n))
+            check(f"null {ext}: required", [e.row for e in libscanio.validate_report(null_path, {"a": {"required": True}}).errors], [2, 3])
+
     check("json array: schema", libscanio.schema(JA), ["customer_id", "name", "revenue"])
     check("json array: count with no filter", libscanio.count(JA), 3)
     check("json array: scan with filter", list(libscanio.scan(JA, where="revenue > 1000")), [

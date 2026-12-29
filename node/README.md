@@ -44,7 +44,7 @@ id,amount
 
 File-based APIs select the format from the file extension. The same filters,
 scans, batches, and validation rules work across all three formats. Scanned
-values are strings, including numbers from JSON.
+values are strings, including numbers from JSON. JSON `null` is an empty string.
 
 ## Scan and filter
 

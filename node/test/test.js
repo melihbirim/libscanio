@@ -238,6 +238,21 @@ async function main() {
     );
     check('ndjson: aggregate sum', libscanio.aggregate(ND, 'revenue').sum, 4500);
 
+    // null is empty wherever the key stands, and every call agrees on it.
+    const nullRows = ['{"a":1,"b":"x"}', '{"a":null,"b":"x"}', '{"b":"x","a":null}', '{"a":"null","b":"x"}'];
+    for (const [ext, text] of [['ndjson', nullRows.join('\n')], ['json', `[${nullRows.join(',\n')}]`]]) {
+      const nullPath = path.join(os.tmpdir(), `libscanio_test_null_${process.pid}.${ext}`);
+      fs.writeFileSync(nullPath, text);
+      try {
+        check(`null ${ext}: scan`, (await collect(libscanio.scan(nullPath))).map((r) => r.a), ['1', '', '', 'null']);
+        check(`null ${ext}: scanArray`, libscanio.scanArray(nullPath).map((r) => r[0]), ['1', '', '', 'null']);
+        check(`null ${ext}: count and scan agree`,
+          [libscanio.count(nullPath, 'a = null'), libscanio.scanArray(nullPath, { where: 'a = null' }).length], [1, 1]);
+      } finally {
+        fs.unlinkSync(nullPath);
+      }
+    }
+
     check('json array: schema', libscanio.schema(JA), ['customer_id', 'name', 'revenue']);
     check('json array: count with no filter', libscanio.count(JA), 3);
     check('json array: scan with filter', await collect(libscanio.scan(JA, { where: 'revenue > 1000' })), [

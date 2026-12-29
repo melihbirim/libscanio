@@ -29,7 +29,8 @@ zero permits no bytes or fields. Limits are inclusive.
 
 Record size is checked before growing record scratch storage; field count
 is checked before decoding or storing excess fields. These limits do not
-replace syntax validation or existing JSON parser token limits. They do not
+replace syntax validation. JSON nested more than 1,024 objects deep always
+fails. They do not
 cap total process memory: read buffers, allocation capacity, retained results,
 and other application allocations remain separate costs.
 
