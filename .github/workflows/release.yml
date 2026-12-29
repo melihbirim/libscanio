@@ -38,123 +38,94 @@ jobs:
     needs: validate
     uses: ./.github/workflows/packages.yml
 
-  build-clib:
+  # The C library and the `scanio` CLI, each on its own kind of runner.
+  build-native:
     needs: validate
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-linux-gnu
-            libdir: lib
-            libname: libscanio.so
-            asset: libscanio-linux-x86_64.so
-          - target: aarch64-linux-gnu
-            libdir: lib
-            libname: libscanio.so
-            asset: libscanio-linux-aarch64.so
-          - target: x86_64-macos
-            libdir: lib
-            libname: libscanio.dylib
-            asset: libscanio-macos-x86_64.dylib
-          - target: aarch64-macos
-            libdir: lib
-            libname: libscanio.dylib
-            asset: libscanio-macos-aarch64.dylib
-          - target: x86_64-windows-gnu
-            # The loadable .dll lands in zig-out/bin on Windows, not
-            # zig-out/lib (which only gets the .lib import stub) —
-            # verified by actually cross-compiling this target locally
-            # before trusting the workflow, not assumed.
-            libdir: bin
-            libname: scanio.dll
-            asset: libscanio-windows-x86_64.dll
+          # manylinux containers, so that the binaries run on glibc 2.28.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+            name: linux-x86_64
+            library: libscanio.so
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+            name: linux-aarch64
+            library: libscanio.so
+          - target: x86_64-apple-darwin
+            os: macos-14
+            name: macos-x86_64
+            library: libscanio.dylib
+          - target: aarch64-apple-darwin
+            os: macos-14
+            name: macos-aarch64
+            library: libscanio.dylib
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            name: windows-x86_64
+            library: scanio.dll
+            # No dependency on the Visual C++ runtime.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
+      - name: Install Rust
+        if: matrix.container
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      # Cross-compiled from Linux for every target above — Zig ships its
-      # own bundled libc/linker for each, no native macOS/Windows machine
-      # needed to BUILD (only to RUN/verify, which ci.yml's matrix does
-      # separately against real runners).
-      - name: Build c-lib for ${{ matrix.target }}
-        run: zig build c-lib -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }}
+      - name: Build
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked -p scanio-c -p scanio-cli --target ${{ matrix.target }}
 
-      - name: Rename artifact
-        run: cp zig-out/${{ matrix.libdir }}/${{ matrix.libname }} ${{ matrix.asset }}
+      - name: Package
+        env:
+          BUILT: target/${{ matrix.target }}/release
+          LIBRARY: ${{ matrix.library }}
+          CLI: scanio-${{ matrix.name }}
+        run: |
+          mkdir c cli
+          cp "$BUILT/$LIBRARY" "c/libscanio-${{ matrix.name }}.${LIBRARY##*.}"
+          cd cli
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../$BUILT/scanio.exe" "$CLI.exe"
+            7z a "$CLI.zip" "$CLI.exe"
+            rm "$CLI.exe"
+          else
+            cp "../$BUILT/scanio" "$CLI"
+            tar -czf "$CLI.tar.gz" "$CLI"
+            rm "$CLI"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: c-${{ matrix.asset }}
-          path: ${{ matrix.asset }}
-
-  # `scanio` CLI — see src/cli.zig's doc comment for why this is a shipped
-  # artifact, not just a dev convenience. Cross-compiled the same way as
-  # build-clib above, packaged the same way csvql's own release.yml packages
-  # its CLI binary.
-  build-cli:
-    needs: validate
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-linux-gnu
-            asset: scanio-linux-x86_64
-            ext: ""
-            pkg: tar.gz
-          - target: aarch64-linux-gnu
-            asset: scanio-linux-aarch64
-            ext: ""
-            pkg: tar.gz
-          - target: x86_64-macos
-            asset: scanio-macos-x86_64
-            ext: ""
-            pkg: tar.gz
-          - target: aarch64-macos
-            asset: scanio-macos-aarch64
-            ext: ""
-            pkg: tar.gz
-          - target: x86_64-windows-gnu
-            asset: scanio-windows-x86_64
-            ext: ".exe"
-            pkg: zip
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
-
-      - name: Build scanio CLI for ${{ matrix.target }}
-        run: zig build cli -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }}
-
-      - name: Package (tar.gz)
-        if: matrix.pkg == 'tar.gz'
-        run: |
-          mkdir -p release
-          cp zig-out/bin/scanio release/${{ matrix.asset }}
-          cd release && tar -czf ${{ matrix.asset }}.tar.gz ${{ matrix.asset }}
-
-      - name: Package (zip — Windows)
-        if: matrix.pkg == 'zip'
-        run: |
-          mkdir -p release
-          cp zig-out/bin/scanio${{ matrix.ext }} release/${{ matrix.asset }}.exe
-          cd release && zip ${{ matrix.asset }}.zip ${{ matrix.asset }}.exe
+          name: c-${{ matrix.name }}
+          path: c/*
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cli-${{ matrix.asset }}
-          path: release/${{ matrix.asset }}.${{ matrix.pkg }}
+          name: cli-${{ matrix.name }}
+          path: cli/*
+          if-no-files-found: error
 
   release:
     permissions:
       contents: write
-    needs: [validate, build-clib, build-cli, packages]
+    needs: [validate, build-native, packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -3,8 +3,8 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.2"
 edition = "2021"
+rust-version = "1.88"
 license-file = "LICENSE.md"
 repository = "https://github.com/melihbirim/libscanio"
 

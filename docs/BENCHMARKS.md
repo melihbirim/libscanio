@@ -1,5 +1,8 @@
 # Benchmarks
 
+**These numbers were measured on the Zig version (0.2.x and earlier), before
+the Rust rewrite. They have not been measured again on the same machine.**
+
 **North star: scan faster, using less memory, than the alternatives.**
 Measured, not assumed — same file, same query, same machine, cross-checked
 row counts (including one independent `awk` ground truth per fixture,
@@ -17,7 +20,7 @@ Chosen deliberately: a bare single-column count on a narrow synthetic
 fixture (the previous version of this page) is a best case for
 general-purpose columnar engines, not a fixture libscanio has any
 particular edge on. A wide row with an early, highly selective filter is
-the case `stop_after_column` (`src/root.zig`) is built for — the per-row
+the case `stop_after_column` (`scanner.rs`) is built for — the per-row
 field split stops the instant the WHERE column is captured, so 45 of the
 row's 51 columns are never touched.
 
@@ -102,7 +105,7 @@ the 2-column projection (its native Rust column scan is genuinely quick
 at that specific shape) — reported as measured, not hidden. The bare
 `count()` gap above was closed by a real fix, not a benchmark trick:
 `count()` with no WHERE now dispatches to `parallelCountRows()` (already
-existed in `src/parallel.zig`, was simply never wired into the C ABI or
+existed in the parallel module, was simply never wired into the C ABI or
 Node binding — see ROADMAP.md) instead of a single-threaded newline scan,
 taking Python from 0.059s to 0.016s and Node from 0.050s to 0.016s,
 essentially tied with polars now instead of 3-4x behind. libscanio wins

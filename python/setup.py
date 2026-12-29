@@ -20,8 +20,8 @@ WINDOWS = sys.platform == "win32"
 # Static archives do not carry the system libraries Rust's std needs.
 # `cargo rustc -p scanio-python --release -- --print native-static-libs`
 SYSTEM_LIBRARIES = {
-    "win32": ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "advapi32"],
-    "darwin": ["iconv", "System", "c", "m"],
+    "win32": ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"],
+    "darwin": ["System", "c", "m"],
 }.get(sys.platform, ["gcc_s", "util", "rt", "pthread", "m", "dl", "c"])
 
 

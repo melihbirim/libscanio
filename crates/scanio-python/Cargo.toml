@@ -1,8 +1,8 @@
 [package]
 name = "scanio-python"
 description = "Rust side of the CPython extension python/libscanio/_native.c"
-version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish = false

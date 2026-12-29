@@ -1,5 +1,9 @@
 # Roadmap
 
+> The milestones below were written while libscanio was in Zig. File names,
+> build commands and timings in them refer to that version, up to 0.2.2. The
+> implementation is now in Rust; see [REQUIREMENTS.md](REQUIREMENTS.md).
+
 ## Core principle
 
 `scan()` is lazy and streaming by default. Never materialize the whole dataset unless explicitly asked (`.collect()` / equivalent).

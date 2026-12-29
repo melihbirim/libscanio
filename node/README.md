@@ -1,7 +1,7 @@
 # libscanio
 
 Stream CSV, NDJSON, and flat JSON files, filter rows, and validate data using
-a native Zig engine through Node's N-API.
+a native Rust engine through Node's N-API.
 
 ## Install
 
@@ -11,7 +11,7 @@ npm install libscanio@0.2.2
 
 Requires Node.js 18 or newer. The package includes native binaries for Linux
 x64/ARM64 (glibc 2.28+), Windows x64, and macOS 14+ on Intel and Apple Silicon.
-No Zig compiler or third-party npm runtime dependencies are required.
+No Rust compiler or third-party npm runtime dependencies are required.
 Alpine/musl, Windows ARM64, and browsers are not supported by these binaries.
 
 ## Supported file formats

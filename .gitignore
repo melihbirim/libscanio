@@ -1,5 +1,3 @@
-zig-out/
-.zig-cache/
 node/binaries/
 node_modules/
 *.tmp
@@ -12,6 +10,7 @@ dist/
 python/libscanio/_native*.so
 python/libscanio/_native*.pyd
 python/libscanio/*.dylib
+python/libscanio/libscanio.so
 python/libscanio/*.dll
 
 # Generated benchmark samples belong in local output or CI artifacts.

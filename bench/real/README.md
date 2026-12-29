@@ -26,8 +26,8 @@ python3 bench_select2_duckdb.py <file>
 
 wrapped in `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux) for
 peak RSS. Needs `duckdb`, `pyarrow`, `polars` (`pip install duckdb
-pyarrow polars`) and the built libscanio Python/Node packages (`zig build
-python-extension`, `zig build node -Doptimize=ReleaseFast`).
+pyarrow polars`) and the built libscanio Python/Node packages (`python3 setup.py
+build_ext --inplace` in `python/`, `npm run build` in `node/`).
 
 Independently verify any row count against the raw file before trusting
 an engine's number:

@@ -1,7 +1,7 @@
 # CPython API migration
 
 All 17 public Python functions now route native operations through `_native`,
-with the Zig core statically linked. There is no public ctypes fallback or
+with the core statically linked. There is no public ctypes fallback or
 row JSON transport. Query options and validation schemas are encoded once as
 JSON input. Python still handles API argument resolution, report classes, and
 profile/describe/schema-inference composition.
@@ -56,7 +56,7 @@ Build both package versions in ReleaseFast first. The script writes
 
 ## Verification
 
-The existing 260 Python tests, 286 Zig tests, 177 Node tests, 33 N-API tests,
+At the time of the migration, the existing 260 Python tests, 286 Zig tests, 177 Node tests, 33 N-API tests,
 and 743 cross-client differential checks pass locally. Additional coverage
 exercises every public API without the ctypes loader, native handle cleanup,
 embedded NULs, empty buffers, and Arrow ownership after garbage collection.

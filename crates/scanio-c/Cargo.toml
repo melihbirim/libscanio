@@ -1,8 +1,8 @@
 [package]
 name = "scanio-c"
 description = "C ABI of libscanio, declared in include/libscanio.h"
-version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
 publish = false

@@ -85,7 +85,7 @@ The package matrix produces:
 Python wheels are repaired by cibuildwheel and installed for native API and
 Arrow ownership tests. Node binaries run both binding suites on native runners;
 the assembled tarball is installed and smoke-tested on Linux. Source distributions
-are not published because the Python source package requires the parent Zig
+are not published because the Python source package requires the parent
 repository to build.
 
 ## Retry npm after an interrupted publication

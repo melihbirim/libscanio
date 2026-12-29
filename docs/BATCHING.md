@@ -3,7 +3,7 @@
 Use batches when an import consumes many rows in Python or Node. They
 reduce language-boundary calls and decode a whole JSON batch at once.
 They do not change the native validation rules or accelerate the existing
-`validate()` summary function, which already runs its loop inside Zig.
+`validate()` summary function, which already runs its loop inside native code.
 
 ```python
 import libscanio
@@ -61,7 +61,8 @@ native library/addon alongside the updated bindings.
 ## Reproducing performance measurements
 
 ```sh
-zig build c-lib node -Doptimize=ReleaseFast
+cargo build --release
+(cd node && npm run build)
 python3 bench/batches.py --rows 200000 --reps 3 --json batch-results.json
 ```
 

@@ -1,7 +1,7 @@
 'use strict';
 
 // Tests for libscanio's Node binding — the real compiled N-API addon,
-// same reasoning as the Python binding's tests: passing Zig tests does
+// same reasoning as the Python binding's tests: passing Rust tests does
 // not prove the built addon works for a real consumer. No test
 // framework dependency — plain asserts, same convention as the Python
 // binding's test_scan.py.
@@ -205,7 +205,7 @@ async function main() {
   // .json -> the NDJSON scanner, sniffed from content for .json
   // specifically) happens inside Query.open() itself, with no format
   // option exposed to Node at all — verified end-to-end here, not just
-  // assumed from the Zig-level tests. Same fixture shape as the CSV
+  // assumed from the core tests. Same fixture shape as the CSV
   // tests above, for direct comparison.
   const ND = path.join(os.tmpdir(), `libscanio_test_${process.pid}.ndjson`);
   fs.writeFileSync(
@@ -293,7 +293,7 @@ async function main() {
   // names.length and silently DROPPED the extras, while scanArray()
   // (raw arrays) kept them — the same file answered differently
   // depending on which function you called. A row with FEWER fields
-  // than the header crashed the columnar path in Zig, which the Python
+  // than the header crashed the columnar path in the core, which the Python
   // client surfaced as an IndexError.
   const raggedPath = path.join(os.tmpdir(), `libscanio_ragged_${process.pid}.csv`);
   fs.writeFileSync(raggedPath, 'a,b,c\n1,2,3\n4,5\n6\n7,8,9,EXTRA\n');
@@ -377,7 +377,7 @@ async function main() {
     fs.unlinkSync(badPath);
   }
 
-  // Import validation. The rules live in Zig precisely so this client
+  // Import validation. The rules live in the core precisely so this client
   // and the Python one cannot drift apart on them; the differential
   // test checks the two against each other directly.
   const valPath = path.join(os.tmpdir(), `libscanio_validate_${process.pid}.csv`);

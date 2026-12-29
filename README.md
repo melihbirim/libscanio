@@ -12,7 +12,7 @@ file size — a 10GB file costs 10GB+ of RAM, or it crashes.
 
 libscanio reads in a fixed-size buffer and never holds more than that,
 regardless of file size. Filter, count, aggregate, or stream rows from
-CSV, NDJSON, or JSON arrays — from Python, Node, C, Zig, or the `scanio`
+CSV, NDJSON, or JSON arrays — from Python, Node, C, Rust, or the `scanio`
 CLI, one `Query` API underneath all of them. See
 [docs/DESIGN.md](docs/DESIGN.md) for how the buffer bound works.
 
@@ -89,16 +89,16 @@ GROUP BY, no SQL. `--group-by`/`--agg` cover the single-column case; for
 anything past that (joins, multi-column GROUP BY, real SQL), see
 [csvql](https://github.com/melihbirim/csvql).
 
-```zig
-const scanio = @import("scanio");
+```rust
+use scanio_core::{Op, Predicate, Query, QueryOptions};
 
-var q = try scanio.Query.open(allocator, "sample.csv", .{
-    .columns = &.{ 0, 24 }, // trip_id, cab_type
-    .where = &.{scanio.Predicate.init(24, .eq, "yellow")},
-});
-defer q.deinit();
-while (try q.next()) |row| {
-    // row.get(0), row.get(1)
+let mut q = Query::open("sample.csv", QueryOptions {
+    columns: Some(vec![0, 24]), // trip_id, cab_type
+    predicates: vec![Predicate::new(24, Op::Eq, "yellow")],
+    ..Default::default()
+})?;
+while q.advance()? {
+    // q.row().get(0), q.row().get(1)
 }
 ```
 
@@ -177,15 +177,16 @@ Full rule reference, benchmarks, and edge cases:
 
 ## Build
 
-Requires [Zig](https://ziglang.org/) 0.15.2.
+Requires [Rust](https://www.rust-lang.org/tools/install) 1.88 or later.
 
 ```bash
-zig build test                           # run the test suite
-zig build cli -Doptimize=ReleaseFast     # -> zig-out/bin/scanio
-zig build c-lib -Doptimize=ReleaseFast   # -> zig-out/lib/libscanio.{dylib,so,dll}
-zig build python-test                    # Python binding suite
-zig build node-test                      # Node binding suite
-zig build diff-test                      # every client, same queries, cross-checked
+cargo build --release                                # -> target/release/{scanio,libscanio.so,...}
+cargo test                                           # core tests
+python3 tests/c_abi_test.py                          # the C library, loaded from Python
+(cd python && python3 setup.py build_ext --inplace)  # Python extension
+python3 python/tests/test_scan.py
+(cd node && npm run build && npm test)               # Node addon
+python3 tests/differential_test.py                   # every client, same queries, cross-checked
 ```
 
 ## Non-goals

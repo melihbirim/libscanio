@@ -2,7 +2,7 @@
 
 Use `validate_to_files()` when the destination is accepted CSV plus rejected
 JSONL. It reads the input once, evaluates the schema, and writes both outputs
-inside Zig. Python receives only the row/error totals. This avoids batch JSON
+inside native code. Python receives only the row/error totals. This avoids batch JSON
 transport, Python row-object construction, and Python per-row writing.
 
 ```python
@@ -71,7 +71,8 @@ and stays valid when the validator is moved.
 ## Reproduce the complete import comparison
 
 ```sh
-zig build c-lib node -Doptimize=ReleaseFast
+cargo build --release
+(cd node && npm run build)
 python3 bench/import_validation.py --rows 200000 --reps 5 --json import-results.json
 ```
 
@@ -88,7 +89,7 @@ CI runs this path on a small fixture and gates output equality, not speed.
 
 ## Historical local results (before the CPython migration)
 
-macOS arm64, Python 3.14.4, Zig 0.15.2 ReleaseFast. Five measured repetitions
+macOS arm64, Python 3.14.4, libscanio 0.2.x (Zig) ReleaseFast. Five measured repetitions
 at 200,000 rows and three at 1,000,000 rows, after a warmup:
 
 | Complete import | 200,000 rows | 1,000,000 rows |

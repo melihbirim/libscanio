@@ -23,7 +23,7 @@ column, not a schema scan() itself relies on or enforces.
 # every process start. `re` is imported lazily inside _parse_where for
 # the same reason (5.0ms) — see _where_patterns(). Both matter because
 # the dominant cost of a small-file query is process startup, not the
-# scan: on a 1MB file the Zig side finishes in ~2ms.
+# scan: on a 1MB file the engine finishes in ~2ms.
 from __future__ import annotations
 
 import datetime
@@ -510,7 +510,7 @@ def _validation_errors(raw: list) -> list[ValidationError]:
 
 
 def validate(source, schema: dict, *, mode="fast", format=None):
-    """Validate a file path or uploaded bytes entirely in Zig.
+    """Validate a file path or uploaded bytes entirely in native code.
 
     Default ``fast`` returns bool, stopping at the first invalid record.
     ``full`` returns all failed records as {values: [...], errors: [...]}.
@@ -649,7 +649,7 @@ def validate_batches(path, schema, *, batch_size=1024, target_bytes=1024 * 1024,
 
 
 def validate_to_files(path, schema, accepted_path, rejected_path):
-    """Route valid CSV and rejected JSONL in Zig. Output paths must not exist.
+    """Route valid CSV and rejected JSONL in native code. Output paths must not exist.
 
     UTF-8 required. Newly created outputs are removed on failure (best effort).
     This returns counts directly through CPython; no fsync is implied.

@@ -249,21 +249,21 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scanio-c"
-version = "0.2.2"
+version = "0.0.0"
 dependencies = [
  "scanio-core",
 ]
 
 [[package]]
 name = "scanio-cli"
-version = "0.2.2"
+version = "0.0.0"
 dependencies = [
  "scanio-core",
 ]
 
 [[package]]
 name = "scanio-core"
-version = "0.2.2"
+version = "0.0.0"
 dependencies = [
  "memchr",
  "ryu",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "scanio-node"
-version = "0.2.2"
+version = "0.0.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "scanio-python"
-version = "0.2.2"
+version = "0.0.0"
 dependencies = [
  "scanio-core",
 ]
