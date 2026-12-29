@@ -1,6 +1,7 @@
 # libscanio
 
 Scan and filter structured data without loading it. Your family's RAM-friendly data scanner.
+Written in Rust; used from Python, Node.js, C and the command line.
 
 ## Problem
 
@@ -25,7 +26,8 @@ the data instead: bigger file, more time, never more memory. That's an
 architectural property, verifiable directly from `docs/DESIGN.md`'s
 chunked-read design, not a benchmark claim against any other engine.
 
-Against other engines, on real NYC taxi data (417MB, 51 columns, a
+Against other engines, measured with the Zig version (0.2.x) before the
+Rust rewrite, on real NYC taxi data (417MB, 51 columns, a
 low-selectivity early-column WHERE — full method and every number:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
@@ -46,7 +48,8 @@ aggregates; single-column GROUP BY (`group_by()`, CSV parallel path — see
 O(N log K) top-K; single-column ORDER BY; per-column type inference
 (`describe()`); schema validation for imports (`validate()`); a C ABI;
 Python and [Node](node/) bindings; an [MCP server](mcp/). No multi-column
-GROUP BY/ORDER BY, or Rust binding yet.
+GROUP BY/ORDER BY yet. The Rust core is a crate in this repository, not
+published on crates.io.
 
 CSV quoting follows RFC 4180 except quoted fields cannot contain a newline
 (the reader is line-oriented, by design — see [DESIGN.md](docs/DESIGN.md)).
