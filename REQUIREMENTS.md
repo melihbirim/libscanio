@@ -33,10 +33,11 @@ New features, new formats, changed defaults.
 - A bad `--where` clause after an `IN (...)` clause is an error. The Zig CLI crashed on it (double free).
 - `scanio_parallel_collect_columnar` counts the header's columns with the delimiter it was given. Zig always used `,`.
 - `scanio_last_error` is kept per thread. Zig kept one for the whole process.
+- JSON `null` is always an empty value. Zig returned the text `null` when the keys came in header order, so a filter could find rows that its count missed.
+- A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects nested more than 1024 deep are rejected.
+- White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
 - Running out of memory ends the process. Zig returned an `OutOfMemory` error.
 
 ## Open questions
 
-- In JSON input, `null` reads as the text `null` on the fast path and as an empty value on the slow path, so the same value can print differently depending on key order, and `a = null` can find rows that a count of the same filter misses. Kept as it was. Which one should it be?
-- A JSON object with 4096 or more structural characters fails with `InvalidJson`. Kept as it was. Should the limit go?
 - In the Node.js package, an argument of the wrong type (`where: 5`) is treated as missing. Kept as it was. Should it be an error?

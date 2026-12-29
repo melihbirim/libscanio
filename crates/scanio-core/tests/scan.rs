@@ -68,18 +68,36 @@ fn json_values_are_text() {
         r#"{"n":1e3,"s":"\ud83d\ude00","z":null}"#, "\n",
         r#"{"other":1}"#, "\n",
     );
-    let want = ["xé\n\"q\"|-1.50|true|x", "😀|1e3||null", "|||"];
+    let want = ["xé\n\"q\"|-1.50|true|x", "😀|1e3||", "|||"];
     for chunk_size in [1, 3, 8, 4096] {
         let options = QueryOptions { chunk_size: Some(chunk_size), ..Default::default() };
-        let got = rows(text, Ndjson, options);
-        assert_eq!(got[0], want[0]);
-        assert!(got[1].starts_with("😀|1e3|"));
-        assert_eq!(got[2], want[2]);
+        assert_eq!(rows(text, Ndjson, options), want);
     }
     let mut nested = query("{\"a\":1}\n{\"a\":{\"b\":1}}\n", Ndjson, everything());
     assert_eq!(all_rows(&mut nested), Err(Error::NestedValueNotSupported));
     let mut cut = query("{\"a\":1}\n{\"a\":2\n", Ndjson, everything());
     assert!(all_rows(&mut cut).is_err());
+}
+
+#[test]
+fn json_null_is_empty_wherever_it_stands() {
+    let lines = [
+        r#"{"a":1,"b":"x"}"#,
+        r#"{"a":null,"b":"x"}"#,
+        r#"{"b":"x","a":null}"#,
+        "{\"a\":null\t,\"b\":\"x\"}",
+        r#"{"a" : null , "b":"\u0078"}"#,
+        r#"{"a":"null","b":"x"}"#,
+    ];
+    let want = ["1|x", "|x", "|x", "|x", "|x", "null|x"];
+    for text in [lines.join("\n"), format!("[{}]", lines.join(",\n"))] {
+        assert_eq!(rows(&text, Ndjson, everything()), want);
+        for (value, n) in [("null", 1), ("", 4)] {
+            let options = || QueryOptions { predicates: vec![Predicate::new(0, Op::Eq, value)], ..Default::default() };
+            assert_eq!(rows(&text, Ndjson, options()).len(), n);
+            assert_eq!(query(&text, Ndjson, options()).count().unwrap(), n);
+        }
+    }
 }
 
 #[test]

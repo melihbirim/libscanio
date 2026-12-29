@@ -47,7 +47,7 @@ errors! {
     Overflow,
     InvalidEscape,
     InvalidUnicodeEscape,
-    TooManyTokens,
+    TooDeep,
     // Requests
     UnknownColumn,
     BadSchema,

@@ -122,7 +122,7 @@ scanio_close(s);
 Python and Node accept `.csv`, `.ndjson`, and `.json` paths — one flat
 object per NDJSON line, or an array of flat objects for JSON. Same scan,
 filter, count, and validation APIs across all three. Values are always
-strings, including numeric JSON values. See
+strings, including numeric JSON values; JSON `null` is an empty string. See
 [Python](python/README.md#supported-file-formats) and
 [Node](node/README.md#supported-file-formats) examples.
 
