@@ -1,0 +1,38 @@
+# libscanio
+
+Streaming scan, filter, aggregate and validate for CSV, NDJSON and JSON files, in bounded memory. One Rust core used from Python, Node.js, C and the command line.
+
+Read `REQUIREMENTS.md` first: it holds the current priority, the decisions already made and the open questions.
+
+## Working rules
+
+- Correctness comes first. A faster path must return exactly what the slow path returns.
+- Ask before writing code. Requirements and questions come first.
+- One logical change per pull request.
+- Do not publish a timing that was not measured. Say on which machine.
+- The public interfaces (Python, Node.js, `include/libscanio.h`, CLI) do not change by accident: the test suites pin them.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/scanio-core` | All logic. No `unsafe` |
+| `crates/scanio-c` | C ABI, builds `libscanio.so` / `libscanio.dylib` / `scanio.dll` |
+| `crates/scanio-python` | Static library linked into the CPython extension |
+| `crates/scanio-node` | Node.js addon (`napi-rs`) |
+| `crates/scanio-cli` | The `scanio` command |
+| `include/libscanio.h` | C header, written by hand |
+| `python/`, `node/`, `mcp/` | Packages built on the crates above |
+| `tests/` | Differential tests against independent engines |
+| `bench/` | Benchmarks |
+
+## Build and test
+
+```bash
+cargo build --release            # target/release/{scanio,libscanio.so,...}
+cargo test                       # unit tests
+python3 examples/smoke_test.py   # C ABI through ctypes
+python3 tests/differential_test.py
+(cd python && python3 setup.py build_ext --inplace && python3 -m unittest discover -s tests)
+(cd node && npm test)
+```
