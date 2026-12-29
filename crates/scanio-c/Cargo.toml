@@ -1,0 +1,17 @@
+[package]
+name = "scanio-c"
+description = "C ABI of libscanio, declared in include/libscanio.h"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "scanio"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+scanio-core = { path = "../scanio-core" }

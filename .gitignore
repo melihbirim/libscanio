@@ -20,3 +20,4 @@ python/libscanio/*.dll
 
 # Local release helper; never publish or commit.
 /release.sh
+target/

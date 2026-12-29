@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/scanio-core", "crates/scanio-c"]
+
+[workspace.package]
+version = "0.2.2"
+edition = "2021"
+license-file = "LICENSE.md"
+repository = "https://github.com/melihbirim/libscanio"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
