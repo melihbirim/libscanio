@@ -120,12 +120,28 @@ scanio_close(s);
 
 ## CSV, NDJSON, and JSON files
 
-Python and Node accept `.csv`, `.ndjson`, and `.json` paths — one flat
-object per NDJSON line, or an array of flat objects for JSON. Same scan,
+Python and Node accept `.csv`, `.ndjson`, and `.json` paths — one object
+per NDJSON line, or an array of objects for JSON. Same scan,
 filter, count, and validation APIs across all three. Values are always
 strings, including numeric JSON values; JSON `null` is an empty string. See
 [Python](python/README.md#supported-file-formats) and
 [Node](node/README.md#supported-file-formats) examples.
+
+### Nested JSON
+
+The members of an object are columns of their own, named with dots. A list
+is one column that holds its JSON text.
+
+```python
+# {"id": 1, "user": {"name": "Ada", "address": {"city": "London"}}, "tags": ["a", "b"]}
+libscanio.scan("events.ndjson", where="user.address.city = London")
+# {'id': '1', 'user.name': 'Ada', 'user.address.city': 'London', 'tags': '["a", "b"]'}
+```
+
+The first record decides the columns. In later records a missing value is
+empty and a value without a column is left out: a new key, or plain text where
+the first record has an object. An object where the first record has a plain
+value or `null` is kept as its JSON text.
 
 ## The rows a filter rejects
 

@@ -1,6 +1,6 @@
 # libscanio
 
-Stream CSV, NDJSON, and flat JSON files, filter rows, and validate data with a
+Stream CSV, NDJSON, and JSON files, filter rows, and validate data with a
 Rust engine exposed through a CPython extension.
 
 ## Install
@@ -28,14 +28,14 @@ id,amount
 2,150
 ```
 
-**`orders.ndjson`** — one flat JSON object per line:
+**`orders.ndjson`** — one JSON object per line:
 
 ```jsonl
 {"id": 1, "amount": 50}
 {"id": 2, "amount": 150}
 ```
 
-**`orders.json`** — an array of flat JSON objects:
+**`orders.json`** — an array of JSON objects:
 
 ```json
 [
@@ -101,7 +101,8 @@ all failures, so its memory use grows with the number of rejected rows.
 ## Limits and documentation
 
 Fields are strings unless explicitly converted. CSV multiline quoted records
-and nested JSON are not supported. Native calls currently hold the Python GIL.
+are not supported. Nested JSON objects become columns such as `user.id`; lists
+stay one column of JSON text. Native calls currently hold the Python GIL.
 
 - [API and examples](https://github.com/melihbirim/libscanio#readme)
 - [Input limits](https://github.com/melihbirim/libscanio/blob/main/docs/INPUT_LIMITS.md)

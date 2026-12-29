@@ -30,7 +30,6 @@ errors! {
     ColumnTooLarge,
     // JSON
     InvalidJson,
-    NestedValueNotSupported,
     MalformedJsonArray,
     InvalidJSON,
     ExpectedQuote,

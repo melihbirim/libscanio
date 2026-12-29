@@ -33,6 +33,7 @@ cargo build --release            # target/release/{scanio,libscanio.so,...}
 cargo test                       # unit tests
 python3 examples/smoke_test.py   # C ABI through ctypes
 python3 tests/differential_test.py
+python3 tests/nested_json_test.py
 (cd python && python3 setup.py build_ext --inplace && python3 -m unittest discover -s tests)
 (cd node && npm test)
 ```

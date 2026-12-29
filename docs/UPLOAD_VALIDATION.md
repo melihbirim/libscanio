@@ -27,7 +27,7 @@ those uploaded bytes in memory or undo download time already spent.
 
 Full output uses positional string values, preserving duplicate CSV column
 names and extra fields on ragged rows. Errors identify the zero-based column
-and its name; structural errors have a null column. JSON uses the same flat
+and its name; structural errors have a null column. JSON uses the same
 record parser and first-record column inference as the existing scanner.
 
 Full mode has no failure cap. Memory grows with rejected data. The CPython
