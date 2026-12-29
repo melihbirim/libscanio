@@ -123,6 +123,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: github.event_name == 'push' # never from a pull request
     permissions:
       contents: write
     needs: [validate, build-native, packages]
@@ -159,6 +160,7 @@ jobs:
           fail_on_unmatched_files: true
 
   publish-pypi:
+    if: github.event_name == 'push' # never from a pull request
     needs: [validate, packages]
     runs-on: ubuntu-latest
     permissions:
@@ -174,6 +176,7 @@ jobs:
           skip-existing: true
 
   publish-npm:
+    if: github.event_name == 'push' # never from a pull request
     needs: [validate, packages]
     runs-on: ubuntu-latest
     permissions:
@@ -192,6 +195,7 @@ jobs:
         run: npm publish ./dist/*.tgz --access public --provenance
 
   update-homebrew:
+    if: github.event_name == 'push' # never from a pull request
     needs: [validate, release]
     runs-on: ubuntu-latest
     steps:
@@ -224,7 +228,7 @@ jobs:
             const base     = `https://github.com/melihbirim/libscanio/releases/download/v${version}`;
 
             const formula = `class Libscanio < Formula
-              desc "Scan huge CSV files without loading them into memory"
+              desc "Scan huge CSV, NDJSON and JSON files without loading them into memory"
               homepage "https://github.com/melihbirim/libscanio"
               version "${version}"
               license "MIT"
