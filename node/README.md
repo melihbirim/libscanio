@@ -6,7 +6,7 @@ a native Rust engine through Node's N-API.
 ## Install
 
 ```sh
-npm install libscanio@0.2.2
+npm install libscanio@0.3.0
 ```
 
 Requires Node.js 18 or newer. The package includes native binaries for Linux
