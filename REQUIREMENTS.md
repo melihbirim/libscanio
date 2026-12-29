@@ -4,7 +4,7 @@
 
 Replace the Zig implementation with Rust. Correctness first, then speed.
 
-Status: the Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history. Still to do: a run on Windows and macOS, and new benchmark numbers on the machine used in `docs/BENCHMARKS.md`.
+Status: the Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history. Still to do: a first run of `ci.yml` and `release.yml` (only `packages.yml` has run), and new benchmark numbers on the machine used in `docs/BENCHMARKS.md`.
 
 ### Must hold
 
