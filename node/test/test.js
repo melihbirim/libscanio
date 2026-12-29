@@ -560,6 +560,19 @@ async function main() {
     check('native import cleanup', [fs.existsSync(good),fs.existsSync(bad)], [false,false]);
   } finally { fs.rmSync(importDir,{recursive:true,force:true}); }
 
+  // groupBy gives the same groups in every format, with and without a filter.
+  const groupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'libscanio-group-'));
+  const asJson = ['{"k":"a","v":1}', '{"k":"b","v":2}', '{"k":"a","v":3}'];
+  for (const [suffix, text] of [['csv', 'k,v\na,1\nb,2\na,3\n'], ['ndjson', asJson.join('\n')], ['json', `[${asJson}]`]]) {
+    const file = path.join(groupDir, `groups.${suffix}`);
+    fs.writeFileSync(file, text);
+    for (const where of [null, 'v > 0']) {
+      const groups = libscanio.groupBy(file, 'k', 'v', where);
+      check(`groupBy ${suffix} where=${where}`, [groups.a.count, groups.a.sum, groups.b.count, groups.b.sum], [2, 4, 1, 2]);
+    }
+  }
+  fs.rmSync(groupDir, {recursive: true});
+
   console.log(`\n${passed}/${total} Node binding tests passed`);
   process.exit(passed === total ? 0 : 1);
 }

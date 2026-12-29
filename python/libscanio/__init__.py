@@ -242,11 +242,8 @@ def aggregate(path, column, where=None):
 def group_by(path, group_column, agg_column, where=None):
     """Group by one column, aggregating another (count/sum/min/max/avg per group).
 
-    v1: one group column, one aggregate column. With no WHERE, uses the
-    multi-threaded CSV engine (parallelGroupBy -- see ROADMAP.md for real
-    numbers against DuckDB/Polars/PyArrow). A WHERE clause routes through
-    the single-threaded path (composes with WHERE already, works on CSV/
-    NDJSON/JSON too, unlike the parallel fast path which is CSV-only).
+    v1: one group column, one aggregate column. CSV without a WHERE clause
+    uses every core. NDJSON, JSON and any WHERE clause use one thread.
     """
     p = _path(path)
     probe = _call("query_open", p, b"{}")
