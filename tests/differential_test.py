@@ -2,7 +2,7 @@
 """Differential test: every client must give the same answer, and that
 answer must be the right one.
 
-Each binding re-implements the same query on top of the same Zig core,
+Each binding re-implements the same query on top of the same Rust core,
 but through a different path — ctypes over the C ABI (Python), N-API
 (Node), and a direct link (the CLI). The existing per-binding suites each
 check their own path in isolation, which cannot catch the failure mode
@@ -14,14 +14,14 @@ three answers, one file, and every suite green.
 So this runs a matrix of queries through all three clients AND against a
 plain-Python oracle that re-implements libscanio's documented semantics
 (see `oracle_rows` below) with nothing but the `csv`/`json` modules. An
-oracle matters: if all three clients share a bug in the Zig core they
+oracle matters: if all three clients share a bug in the core they
 agree with each other perfectly.
 
 Usage: python3 tests/differential_test.py
 Requires: node on PATH, the C ABI lib and the N-API addon built.
-    zig build c-lib -Doptimize=ReleaseFast
-    zig build node   -Doptimize=ReleaseFast
-    zig build cli    -Doptimize=ReleaseFast
+    cargo build --release
+    (cd node && npm run build)
+    (cd python && python3 setup.py build_ext --inplace)
 """
 import csv
 import re
@@ -46,10 +46,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 import libscanio  # noqa: E402
 
-# .exe on Windows — zig-out/bin/scanio does not exist there, and the
-# check below would report the CLI as unbuilt on a runner that had just
-# built it (which is exactly how this failed in CI).
-CLI = os.path.join(REPO, "zig-out", "bin", "scanio.exe" if sys.platform == "win32" else "scanio")
+CLI = os.path.join(REPO, "target", "release", "scanio.exe" if sys.platform == "win32" else "scanio")
 
 passed = 0
 failed = 0
@@ -72,7 +69,7 @@ def check(label, actual, expected):
 def parse_numeric(s):
     """A field is 'a number' only if it parses AND is finite.
 
-    Matches query.zig's parseNumeric: "nan"/"inf" are text, not
+    Matches parse_numeric in crates/scanio-core/src/number.rs: "nan"/"inf" are text, not
     arithmetic, or one such cell poisons a whole column.
     """
     try:
@@ -418,10 +415,10 @@ QUERIES = [
 
 # ── validation: an independent oracle, plus all three clients ────────
 #
-# The rules live in Zig so the three clients cannot drift apart. That is
-# only worth asserting against something that did NOT come from Zig, so
+# The rules live in the core so the three clients cannot drift apart. That is
+# only worth asserting against something that did NOT come from it, so
 # the checks below are written here from the documented rule semantics,
-# not ported from src/validate.zig.
+# not ported from validate.rs.
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME = re.compile(
@@ -622,7 +619,7 @@ VALIDATION_CASES = [
 
 def main():
     if not os.path.exists(CLI):
-        print(f"missing {CLI} — run: zig build cli -Doptimize=ReleaseFast")
+        print(f"missing {CLI} — run: cargo build --release")
         return 1
 
     with tempfile.TemporaryDirectory() as tmp:

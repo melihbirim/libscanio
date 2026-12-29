@@ -8,7 +8,7 @@
     "binaries/"
   ],
   "scripts": {
-    "build": "cd .. && zig build node -Doptimize=ReleaseFast && mkdir -p node/binaries && cp zig-out/lib/scanio.node node/binaries/$(node -p \"process.platform + '-' + process.arch\").node",
+    "build": "node build.js",
     "test": "node test/addon_test.js && node test/test.js"
   },
   "keywords": [

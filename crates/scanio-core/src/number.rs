@@ -257,6 +257,47 @@ pub fn parse_unsigned(s: &[u8], base: u32, max: u64) -> Option<u64> {
     (!negative || v == 0).then_some(v)
 }
 
+/// Appends the shortest decimal text that reads back as `v`, without an
+/// exponent. Of two equally short and equally close texts it takes the even
+/// one, as JavaScript and Python do; `f64`'s `Display` does not.
+pub fn write_float(out: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        out.extend(if v.is_nan() { "nan" } else if v > 0.0 { "inf" } else { "-inf" }.bytes());
+        return;
+    }
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(v);
+    let (mantissa, exponent) = match text.split_once('e') {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (text, 0),
+    };
+    let mantissa = match mantissa.strip_prefix('-') {
+        Some(m) => {
+            out.push(b'-');
+            m
+        }
+        None => mantissa,
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let fraction = fraction.trim_end_matches('0');
+    // Where the decimal point goes in `whole` followed by `fraction`.
+    let point = whole.len() as i32 + exponent;
+    let digits = whole.bytes().chain(fraction.bytes());
+    if point <= 0 {
+        out.extend(b"0.");
+        out.extend(std::iter::repeat_n(b'0', -point as usize));
+        out.extend(digits);
+        return;
+    }
+    let (point, n_digits) = (point as usize, whole.len() + fraction.len());
+    out.extend(digits.clone().take(point));
+    out.extend(std::iter::repeat_n(b'0', point.saturating_sub(n_digits)));
+    if n_digits > point {
+        out.push(b'.');
+        out.extend(digits.skip(point));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +357,37 @@ mod tests {
             assert_eq!(parse_unsigned(bad, 10, max), None);
         }
         assert_eq!(parse_unsigned(b"100", 10, 99), None);
+    }
+
+    #[test]
+    fn floats_as_text() {
+        let text = |v: f64| {
+            let mut out = Vec::new();
+            write_float(&mut out, v);
+            String::from_utf8(out).unwrap()
+        };
+        for (v, want) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (1.0, "1"),
+            (-12.5, "-12.5"),
+            (0.001, "0.001"),
+            (1.5e-7, "0.00000015"),
+            (1e23, "100000000000000000000000"),
+            (123456789012345680000.0, "123456789012345680000"),
+            (1801439850948399.25, "1801439850948399.2"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+        ] {
+            assert_eq!(text(v), want);
+        }
+        assert_eq!(text(f64::MIN_POSITIVE).len(), 326);
+        for i in 0..200_000u64 {
+            let v = f64::from_bits(i.wrapping_mul(0x9e3779b97f4a7c15));
+            if v.is_finite() {
+                assert_eq!(text(v).parse::<f64>().unwrap().to_bits(), v.to_bits());
+            }
+        }
     }
 }

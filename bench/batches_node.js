@@ -1,6 +1,6 @@
 'use strict';
 const s = require('../node');
-const addon = require('../zig-out/lib/scanio.node');
+const addon = require(`../node/binaries/${process.platform}-${process.arch}.node`);
 // Addon gets its own build-mode check; a ReleaseFast C library is not proof.
 if (addon.buildMode() !== 'ReleaseFast') throw new Error('Rebuild node with -Doptimize=ReleaseFast');
 const [engine, path, validationArg, warmArg, size, bytes] = process.argv.slice(2);

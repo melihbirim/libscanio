@@ -1,12 +1,8 @@
 """dlopen() smoke test for libscanio's C ABI.
 
-Zig's own `zig build test` runs in-process — it never dlopen()s the
-built shared library the way a real host (Python ctypes, Node N-API)
-does. That gap is exactly what let csvql's #149 (a native-binding crash)
-ship: the library compiled and its own tests passed, but it aborted the
-first time a real host process dlopen()'d it. This script is the
-equivalent check for libscanio: does the .dylib/.so actually work when
-loaded the way a real consumer loads it, not just when compiled?
+`cargo test` runs in-process: it never dlopen()s the built shared library
+the way a real host does. A library can compile, pass its own tests and
+still abort the first time a host loads it. This loads it like one.
 
 Usage: python3 examples/smoke_test.py [path/to/libscanio.dylib]
 """
@@ -17,16 +13,8 @@ import sys
 import tempfile
 
 def _default_lib_path():
-    here = os.path.dirname(__file__)
-    if sys.platform == "win32":
-        # The loadable .dll lands in zig-out/bin on Windows, not
-        # zig-out/lib (which only gets the .lib import stub) — real bug
-        # found running this in CI: this used to fall through to the
-        # "else" branch below and look for a nonexistent libscanio.so.
-        return os.path.join(here, "..", "zig-out", "bin", "scanio.dll")
-    if sys.platform == "darwin":
-        return os.path.join(here, "..", "zig-out", "lib", "libscanio.dylib")
-    return os.path.join(here, "..", "zig-out", "lib", "libscanio.so")
+    name = {"win32": "scanio.dll", "darwin": "libscanio.dylib"}.get(sys.platform, "libscanio.so")
+    return os.path.join(os.path.dirname(__file__), "..", "target", "release", name)
 
 
 lib_path = sys.argv[1] if len(sys.argv) > 1 else _default_lib_path()

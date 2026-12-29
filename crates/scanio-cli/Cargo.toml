@@ -1,0 +1,18 @@
+[package]
+name = "scanio-cli"
+description = "The scanio command"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "scanio"
+path = "src/main.rs"
+
+[dependencies]
+scanio-core = { path = "../scanio-core" }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -3,9 +3,7 @@
 /**
  * libscanio — scan huge CSV files without loading them into memory.
  *
- * N-API binding — compiled directly against Node's own headers, no
- * dynamic FFI layer at all. See src/node_binding.zig's doc comment for
- * the design, and ROADMAP.md's M5b entry for the history.
+ * An N-API addon written in Rust: crates/scanio-node.
  *
  *   const libscanio = require('libscanio');
  *
@@ -28,16 +26,9 @@ const fs = require('fs');
 class ScanError extends Error {}
 
 function findAddon() {
-  const bundled = path.join(__dirname, 'binaries', `${process.platform}-${process.arch}.node`);
-  if (fs.existsSync(bundled)) return require(bundled);
-
-  const dev = path.join(__dirname, '..', 'zig-out', 'lib', 'scanio.node');
-  if (fs.existsSync(dev)) return require(dev);
-
-  throw new Error(
-    `Could not find scanio.node. Searched:\n  ${bundled}\n  ${dev}\n` +
-      'Run `zig build node -Doptimize=ReleaseFast` from the repo root to build it.'
-  );
+  const file = path.join(__dirname, 'binaries', `${process.platform}-${process.arch}.node`);
+  if (fs.existsSync(file)) return require(file);
+  throw new Error(`Could not find ${file}. Run \`npm run build\` in node/ to build it (needs Cargo).`);
 }
 
 let _addon = null;

@@ -1,11 +1,11 @@
 // Real, comprehensive test for the N-API addon — no mocks, exercises
-// every exported function directly against the compiled zig-out
+// every exported function directly against the compiled
 // binary. Same fixture shape as node/test/test.js.
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
 
-const addonPath = path.join(__dirname, '..', '..', 'zig-out', 'lib', 'scanio.node');
+const addonPath = path.join(__dirname, '..', 'binaries', `${process.platform}-${process.arch}.node`);
 const addon = require(addonPath);
 
 let passed = 0;
@@ -118,7 +118,7 @@ try {
   // Handle-validation regression guard: a garbage/stale/negative handle
   // must fail cleanly (a normal JS exception), not dereference arbitrary
   // memory. Real risk with the earlier raw-pointer-as-number design —
-  // see src/node_binding.zig's handle_registry doc comment.
+  // see Registry in crates/scanio-node/src/lib.rs.
   checkThrows('nextRowJson: garbage handle throws instead of crashing', () => addon.nextRowJson(999999999));
   checkThrows('nextRowJson: negative handle throws instead of crashing', () => addon.nextRowJson(-1));
   total++;

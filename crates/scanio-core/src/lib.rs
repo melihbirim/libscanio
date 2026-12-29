@@ -30,7 +30,7 @@ pub use import::{validate_to_files, ImportStats};
 pub use json_value::{write_integer, write_json_string, write_json_strings, Json};
 pub use limits::InputLimits;
 pub use ndjson::{NdjsonOptions, NdjsonScanner};
-pub use number::{parse_numeric, parse_unsigned};
+pub use number::{parse_numeric, parse_unsigned, write_float};
 pub use order::{order_by, top_k};
 pub use query::{matches, Format, Op, Predicate, Query, QueryOptions};
 pub use reader::DEFAULT_CHUNK_SIZE;

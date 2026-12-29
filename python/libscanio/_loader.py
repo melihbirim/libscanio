@@ -3,13 +3,13 @@ Locates and loads libscanio (.dll on Windows, .dylib on macOS, .so elsewhere).
 
 Search order:
   1. Same directory as this file (installed wheel — lib bundled alongside .py)
-  2. zig-out/lib relative to the repo root (development build)
+  2. target/release relative to the repo root (development build)
   3. Directories listed in the LIBSCANIO_LIB_PATH environment variable
 """
 
 # os.path, not pathlib: pathlib pulls in urllib.parse and costs ~3.7ms
 # of import time, which is a large slice of the total latency of a small
-# query (the Zig scan of a 1MB file takes ~2ms).
+# query (the scan of a 1MB file takes ~2ms).
 from __future__ import annotations
 
 import ctypes
@@ -37,13 +37,8 @@ def _candidate_dirs() -> list[str]:
         if nxt == parent:
             break
         parent = nxt
-        if os.path.exists(os.path.join(parent, "build.zig")):
-            # zig-out/lib on POSIX; on Windows the loadable .dll lands in
-            # zig-out/bin (zig-out/lib only gets the .lib import stub) —
-            # check both rather than special-case by platform, since it's
-            # harmless to check a dir that doesn't have the file.
-            dirs.append(os.path.join(parent, "zig-out", "lib"))
-            dirs.append(os.path.join(parent, "zig-out", "bin"))
+        if os.path.exists(os.path.join(parent, "Cargo.toml")):
+            dirs.append(os.path.join(parent, "target", "release"))
             break
 
     env_path = os.environ.get("LIBSCANIO_LIB_PATH")
@@ -70,7 +65,7 @@ def load() -> ctypes.CDLL:
     searched = "\n  ".join(os.path.join(d, name) for d in _candidate_dirs())
     raise FileNotFoundError(
         f"Could not find {name}. Searched:\n  {searched}\n"
-        "Run `zig build c-lib -Doptimize=ReleaseFast` to build it, "
+        "Run `cargo build --release` to build it, "
         "or set LIBSCANIO_LIB_PATH to its directory."
     )
 

@@ -72,6 +72,7 @@ errors! {
     InputOutput,
     BrokenPipe,
     FileBusy,
+    FileTooBig,
     ReadOnlyFileSystem,
     SystemResources,
     WriteFailed,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/scanio-core", "crates/scanio-c"]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.2.2"

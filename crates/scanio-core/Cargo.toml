@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 memchr = "2"
+ryu = "1.0.23"
 
 [lints.rust]
 unsafe_code = "forbid"

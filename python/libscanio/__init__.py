@@ -61,7 +61,7 @@ def _backend():
     try:
         from . import _native
     except ImportError as exc:
-        raise ScanError("Build the CPython extension: zig build python-extension") from exc
+        raise ScanError("Build the CPython extension: python3 python/setup.py build_ext --inplace") from exc
     return _native
 
 
@@ -544,7 +544,7 @@ def validate(source, schema: dict, *, mode="fast", format=None):
     try:
         from . import _native
     except ImportError as exc:
-        raise ScanError("Build the CPython extension: zig build python-extension (requires setuptools and a C compiler)") from exc
+        raise ScanError("Build the CPython extension: python3 python/setup.py build_ext --inplace (requires Cargo, setuptools and a C compiler)") from exc
     try:
         return _native.validate(data, json.dumps(schema).encode(), source_format, mode == "full")
     except ValueError as exc:

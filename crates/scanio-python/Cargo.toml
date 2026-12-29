@@ -1,0 +1,17 @@
+[package]
+name = "scanio-python"
+description = "Rust side of the CPython extension python/libscanio/_native.c"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "scanio_python"
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+scanio-core = { path = "../scanio-core" }
