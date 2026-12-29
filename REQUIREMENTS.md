@@ -4,7 +4,7 @@
 
 Replace the Zig implementation with Rust. Correctness first, then speed.
 
-Status: the Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history. Still to do: new benchmark numbers on the machine used in `docs/BENCHMARKS.md`.
+Status: the Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history. Next: a parallel top K (`topk` runs on one thread).
 
 ### Must hold
 

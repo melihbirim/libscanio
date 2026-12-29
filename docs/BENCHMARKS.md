@@ -1,5 +1,73 @@
 # Benchmarks
 
+libscanio against DuckDB, Polars, PyArrow and pandas: same file, same query,
+same machine. Every engine gave the same answer to every query below; a query
+whose answers differ gets no numbers.
+
+**Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.80 GHz), 15 GB RAM.
+**Versions:** Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2, libscanio 0.3.0.
+**Data:** [NYC taxi trips](https://blobs.duckdb.org/data/nyc-taxi-dataset/), 51 columns, CSV.
+
+## 1M rows, 425 MB
+
+| | libscanio | DuckDB | Polars | PyArrow | pandas |
+|---|---|---|---|---|---|
+| 1st places | 5 of 7 | 0 of 7 | 2 of 7 | 0 of 7 | 0 of 7 |
+| average place | 1.4 | 2.9 | 1.7 | 4.4 | 4.6 |
+| peak memory | 20–51 MB | 278–350 MB | 494–639 MB | 222–285 MB | 150–1,700 MB |
+
+| query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
+|---|---|---|---|---|---|---|
+| count of all rows | **0.023 s** | 0.392 s | 0.036 s | 0.803 s | 1.0 s | 1st |
+| count where rate_code_id = 6 | **0.039 s** | 0.398 s | 0.167 s | 0.861 s | 0.854 s | 1st |
+| count where trip_distance > 5 | **0.060 s** | 0.407 s | 0.182 s | 0.885 s | 0.812 s | 1st |
+| all columns where rate_code_id = 6 | **0.130 s** | 0.822 s | 0.581 s | 1.7 s | 11.3 s | 1st |
+| 2 columns where trip_distance > 5 | 0.329 s | 0.525 s | **0.291 s** | 1.0 s | 1.7 s | 2nd |
+| sum(total_amount) by passenger_count | **0.141 s** | 0.419 s | 0.175 s | 0.950 s | 0.972 s | 1st |
+| top 10 by total_amount | 0.470 s | 0.444 s | **0.194 s** | 0.960 s | 0.841 s | 3rd |
+
+![1M rows: time per query and memory](compare-1m.svg)
+
+## The queries
+
+| query | libscanio (Python) | the same in SQL |
+|---|---|---|
+| count of all rows | `count(path)` | `SELECT count(*) FROM trips` |
+| count where rate_code_id = 6 | `count(path, where="rate_code_id = 6")` | `SELECT count(*) FROM trips WHERE rate_code_id = '6'` |
+| count where trip_distance > 5 | `count(path, where="trip_distance > 5")` | `SELECT count(*) FROM trips WHERE trip_distance > 5` |
+| all columns where rate_code_id = 6 | `scan_array(path, where="rate_code_id = 6")` | `SELECT * FROM trips WHERE rate_code_id = '6'` |
+| 2 columns where trip_distance > 5 | `scan_array(path, columns=["trip_id", "total_amount"], where="trip_distance > 5")` | `SELECT trip_id, total_amount FROM trips WHERE trip_distance > 5` |
+| sum(total_amount) by passenger_count | `group_by(path, "passenger_count", "total_amount")` | `SELECT passenger_count, sum(total_amount) FROM trips GROUP BY 1` |
+| top 10 by total_amount | `topk(path, "total_amount", 10)` | `SELECT total_amount FROM trips ORDER BY 1 DESC LIMIT 10` |
+
+What each engine runs, line by line: [`bench/compare.py`](../bench/compare.py).
+
+## How it is measured
+
+- Each run is a new process. The time covers the query, not the import. The
+  1M-row file is in the page cache; the 20M-row file may be only partly.
+- Engines take turns. The first round is dropped; the tables show the median of
+  5 rounds (1M rows) and 3 rounds (20M rows).
+- Queries that return rows return them as Python tuples, in every engine.
+- `topk` returns the ten whole rows. The other engines are asked only for the column.
+- Memory is the peak of the whole process, including Python and the engine's
+  libraries. It counts file pages that an engine maps, which the system can take
+  back, so a high number is not always memory the engine must have.
+- DuckDB, Polars and PyArrow read text columns and convert only what a query
+  computes on, as libscanio does. DuckDB is given the column names and types, its
+  fastest setting. pandas reads only the columns a query needs.
+
+Run it yourself (the file comes from csvql's
+[`bench/bench_taxi.sh`](https://github.com/melihbirim/csvql/blob/main/bench/bench_taxi.sh)):
+
+```bash
+pip install duckdb polars pyarrow pandas
+python3 bench/compare.py sample.csv > results.txt
+python3 bench/chart.py "1M rows, 425 MB" chart.svg results.txt
+```
+
+## Earlier numbers: the Zig version, Apple M2 Pro
+
 **These numbers were measured on the Zig version (0.2.x and earlier), before
 the Rust rewrite. They have not been measured again on the same machine.**
 
@@ -35,7 +103,7 @@ columns forced to string — no type inference, same as libscanio, for a
 fair comparison), `pyarrow.dataset` (same, forced string column type),
 `polars` (`scan_csv(infer_schema=False)`, lazy, `engine="streaming"`).
 
-## 417MB, 1M rows, 51 columns
+### 417MB, 1M rows, 51 columns
 
 | engine | time | peak RSS |
 |---|---|---|
@@ -50,7 +118,7 @@ memory. (Was 0.097s/16.3MB Python, 0.089s/40.3MB Node before a real fix —
 `parallelCountRowsWhere()` existed since M9 but was never wired into the
 WHERE-filtered count path; see ROADMAP.md.)
 
-## 8.5GB, 20M rows, same schema (20x bigger file)
+### 8.5GB, 20M rows, same schema (20x bigger file)
 
 | engine | time | peak RSS |
 |---|---|---|
@@ -67,7 +135,7 @@ moved going from 417MB to 8.5GB (20x the file), while every other
 engine's memory scaled with the file: polars 538MB → 2.4GB, pyarrow
 159MB → 182MB, duckdb 238MB → 393MB.
 
-## 17GB, 40M rows, same schema (checking the win holds at 2x again)
+### 17GB, 40M rows, same schema (checking the win holds at 2x again)
 
 Not a special case at 8.5GB — same query, same schema, `trips_16gb.csv`:
 
@@ -85,7 +153,7 @@ Row counts matched exactly across every engine, all three fixtures — 26 at
 417MB, 317 at 8.5GB, 634 at 17GB — confirmed against an independent `awk`
 scan of the raw file before any engine's number was trusted.
 
-## Other query shapes (417MB fixture)
+### Other query shapes (417MB fixture)
 
 Same rigor, same file, three more shapes: a bare count (no WHERE), a
 2-column projection, and all 51 columns — plus schema validation, which

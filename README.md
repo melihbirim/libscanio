@@ -26,19 +26,18 @@ the data instead: bigger file, more time, never more memory. That's an
 architectural property, verifiable directly from `docs/DESIGN.md`'s
 chunked-read design, not a benchmark claim against any other engine.
 
-Against other engines, measured with the Zig version (0.2.x) before the
-Rust rewrite, on real NYC taxi data (417MB, 51 columns, a
-low-selectivity early-column WHERE — full method and every number:
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+Against other engines, on real NYC taxi data (1M rows, 425 MB, 51 columns; a
+4-core Linux VM). All five gave the same answers:
 
-- **0.016-0.023s, 30-54MB peak RSS** (Python/Node) vs polars (0.122s,
-  538MB), duckdb (0.306s, 238MB), pyarrow.dataset (0.785s, 159MB).
-- At 8.5GB (20x bigger): **1.46-1.75s, 30-54MB** — still beats duckdb
-  (3.08s), pyarrow (16.0s), and polars (16.6s, 2.4GB).
+| | libscanio | DuckDB | Polars | PyArrow | pandas |
+|---|---|---|---|---|---|
+| 1st places | **5 of 7** | 0 of 7 | 2 of 7 | 0 of 7 | 0 of 7 |
+| peak memory | **20–51 MB** | 278–350 MB | 494–639 MB | 222–285 MB | 150–1,700 MB |
 
-Not every shape wins: polars' native column scan is faster on a bare
-2-column projection. Full breakdown, including that honest loss, is in
-the doc above.
+![Time per query and memory for libscanio, DuckDB, Polars, PyArrow and pandas](https://raw.githubusercontent.com/melihbirim/libscanio/main/docs/compare-1m.svg)
+
+Polars is faster on two of the seven: two columns of many rows, and top 10.
+The queries, the method and every number: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Status
 
