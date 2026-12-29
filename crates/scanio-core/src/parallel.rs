@@ -516,7 +516,7 @@ pub fn scan_columns(
 /// The most one worker of [`group_by`] reads before the sums are made.
 const GROUP_BLOCK: u64 = 8 * 1024 * 1024;
 
-/// [`crate::group_by`] for a whole CSV file.
+/// [`crate::group_by`] for a whole file. JSON is read by one thread.
 ///
 /// Workers only split and parse. The sums are made in file order on one thread,
 /// so they are bit for bit the sums of a sequential scan. That happens after
@@ -528,7 +528,11 @@ pub fn group_by(
     agg_column: usize,
     threads: usize,
 ) -> Result<Groups> {
-    let file = SharedFile::open(path.as_ref())?;
+    let path = path.as_ref();
+    if Format::of(path) == Format::Ndjson {
+        return crate::group_by(&mut Query::open(path, QueryOptions::default())?, group_column, agg_column);
+    }
+    let file = SharedFile::open(path)?;
     let start = file.data_start(Format::Csv)?;
     if start >= file.size {
         return Ok(Groups::default());

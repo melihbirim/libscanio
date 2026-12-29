@@ -699,5 +699,24 @@ del marker, result
 gc.collect()
 check('CPython caller-created cycles are collected', reference() is None, True)
 
+# group_by gives the same groups in every format, with and without a filter.
+import os
+import tempfile
+records = [('a', 1), ('b', 2), ('a', 3)]
+as_json = ['{"k":"%s","v":%d}' % r for r in records]
+with tempfile.TemporaryDirectory() as directory:
+    for suffix, text in [
+        ('csv', 'k,v\n' + ''.join('%s,%d\n' % r for r in records)),
+        ('ndjson', '\n'.join(as_json)),
+        ('json', '[' + ','.join(as_json) + ']'),
+    ]:
+        path = os.path.join(directory, 'groups.' + suffix)
+        with open(path, 'w') as f:
+            f.write(text)
+        for where in (None, 'v > 0'):
+            groups = libscanio.group_by(path, 'k', 'v', where=where)
+            check(f'group_by {suffix} where={where}', {k: (g['count'], g['sum']) for k, g in groups.items()},
+                  {'a': (2, 4.0), 'b': (1, 2.0)})
+
 print(f"\n{passed}/{total} Python binding tests passed")
 sys.exit(0 if passed == total else 1)

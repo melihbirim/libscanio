@@ -68,14 +68,16 @@ fn counts_and_columns_match_a_sequential_scan() {
 
 #[test]
 fn groups_match_a_sequential_scan_to_the_last_bit() {
-    let [(suffix, text), ..] = in_every_format(&HEADER, &big_table());
-    let file = TempFile::new(suffix, &text);
-    let want = group_by(&mut open(&file, &[], false), 1, 2).unwrap().into_entries();
-    for threads in THREADS {
-        let got = parallel::group_by(&file, b',', 1, 2, threads).unwrap().into_entries();
-        assert_eq!(got.len(), want.len());
-        for ((k, a), (want_k, b)) in got.iter().zip(&want) {
-            assert_eq!((k, a.count, a.sum.to_bits(), a.min, a.max), (want_k, b.count, b.sum.to_bits(), b.min, b.max));
+    for (suffix, text) in in_every_format(&HEADER, &big_table()) {
+        let file = TempFile::new(suffix, &text);
+        let want = group_by(&mut open(&file, &[], false), 1, 2).unwrap().into_entries();
+        assert!(want.len() > 1 && want.iter().any(|(_, a)| a.count > 0));
+        for threads in THREADS {
+            let got = parallel::group_by(&file, b',', 1, 2, threads).unwrap().into_entries();
+            assert_eq!(got.len(), want.len(), "{suffix}");
+            for ((k, a), (want_k, b)) in got.iter().zip(&want) {
+                assert_eq!((k, a.count, a.sum.to_bits(), a.min, a.max), (want_k, b.count, b.sum.to_bits(), b.min, b.max));
+            }
         }
     }
 }
