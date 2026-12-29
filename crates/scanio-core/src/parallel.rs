@@ -16,7 +16,7 @@ use memchr::memchr;
 use crate::aggregate::Groups;
 use crate::csv::Fields;
 use crate::error::{Error, Result};
-use crate::json::{JsonFields, JsonHeader, Nested};
+use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::ndjson::starts_an_array;
 use crate::number::parse_numeric;
@@ -323,11 +323,11 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
 }
 
 /// One line of NDJSON in a parallel scan. Blank and malformed lines are
-/// skipped, and nested values are empty.
+/// skipped.
 fn read_ndjson_line(fields: &mut JsonFields, line: &[u8], header: &JsonHeader) -> bool {
     let want = header.names.len();
     !line.is_empty()
-        && (fields.read_in_order(line, header, want) || fields.read(line, header, want, Nested::Skip).is_ok())
+        && (fields.read_in_order(line, header, want) || fields.read(line, header, want).is_ok())
 }
 
 /// How many rows match `predicates`.
@@ -352,7 +352,7 @@ pub fn count_rows_where(
             let mut fields = JsonFields::default();
             let mut n = 0;
             file.for_each_object(range, |object| {
-                let read = fields.read(object, &header, header.names.len(), Nested::Skip);
+                let read = fields.read(object, &header, header.names.len());
                 n += (read.is_ok() && accepts(fields.row(object))) as usize;
             })?;
             Ok(n)

@@ -1,6 +1,6 @@
 # libscanio
 
-Stream CSV, NDJSON, and flat JSON files, filter rows, and validate data using
+Stream CSV, NDJSON, and JSON files, filter rows, and validate data using
 a native Rust engine through Node's N-API.
 
 ## Install
@@ -26,14 +26,14 @@ id,amount
 2,150
 ```
 
-**`orders.ndjson`** — one flat JSON object per line:
+**`orders.ndjson`** — one JSON object per line:
 
 ```jsonl
 {"id": 1, "amount": 50}
 {"id": 2, "amount": 150}
 ```
 
-**`orders.json`** — an array of flat JSON objects:
+**`orders.json`** — an array of JSON objects:
 
 ```json
 [
@@ -94,7 +94,8 @@ and other collectors retain their results. Values are strings; conversion is
 explicit. Native work runs synchronously on the calling thread, including
 within async iterators, so long operations can block the event loop.
 
-CSV multiline quoted records and nested JSON are not supported.
+CSV multiline quoted records are not supported. Nested JSON objects become
+columns such as `user.id`; lists stay one column of JSON text.
 
 - [API and examples](https://github.com/melihbirim/libscanio#readme)
 - [Input limits](https://github.com/melihbirim/libscanio/blob/main/docs/INPUT_LIMITS.md)

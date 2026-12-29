@@ -8,7 +8,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 
 ### Before 1.0
 
-- [ ] `group_by` without a filter is right on JSON files.
+- [x] `group_by` without a filter is right on JSON files.
 - [ ] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
 - [ ] NDJSON in `bench/compare.py`, against the same engines.
 - [ ] Every core for `topk`, and for the JSON queries that use one thread.
@@ -45,6 +45,10 @@ Correctness first, then speed.
 - `scanio_last_error` is kept per thread. Zig kept one for the whole process.
 - JSON `null` is always an empty value. Zig returned the text `null` when the keys came in header order, so a filter could find rows that its count missed.
 - A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects nested more than 1024 deep are rejected.
+- Nested JSON objects are columns such as `user.id`, and lists are columns with their JSON text. Zig failed with `NestedValueNotSupported`.
+- A string that ends in a backslash inside a JSON list (`["C:\\"]`) is valid. Zig rejected the record.
+- When a JSON record has the same key twice, `scan_array` and a filtered `count` see both values, as `scan` does.
+- In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
 - `GROUP BY` without a filter works on JSON. Zig read the JSON as CSV and returned wrong groups.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.

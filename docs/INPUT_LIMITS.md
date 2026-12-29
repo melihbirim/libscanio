@@ -18,8 +18,9 @@ zero permits no bytes or fields. Limits are inclusive.
 - CSV and NDJSON record bytes include everything before LF, including CR
   in CRLF. JSON-array record bytes include the object's braces but exclude
   surrounding separators. CSV remains line-oriented; multiline CSV is unsupported.
-- CSV fields and top-level JSON members count toward `max_fields`. JSON
-  members outside the first record's schema also count; nested members do not.
+- CSV fields and JSON members count toward `max_fields`. Members of nested
+  objects and members outside the first record's schema also count; members
+  inside lists do not.
 - Headers and consumed records are checked. Projection cannot hide excess
   fields, and counts use the scanner when limits are enabled. A query limit
   stops consumption; records after that stopping point are not checked.

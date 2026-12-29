@@ -74,7 +74,7 @@ fn json_values_are_text() {
         assert_eq!(rows(text, Ndjson, options), want);
     }
     let mut nested = query("{\"a\":1}\n{\"a\":{\"b\":1}}\n", Ndjson, everything());
-    assert_eq!(all_rows(&mut nested), Err(Error::NestedValueNotSupported));
+    assert_eq!(all_rows(&mut nested).unwrap(), [["1"], [r#"{"b":1}"#]]);
     let mut cut = query("{\"a\":1}\n{\"a\":2\n", Ndjson, everything());
     assert!(all_rows(&mut cut).is_err());
 }

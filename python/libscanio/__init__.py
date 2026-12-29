@@ -47,8 +47,8 @@ def _where_patterns():
         import re
 
         _WHERE_PATTERNS = (
-            re.compile(r"^(\w+)\s*(>=|<=|!=|>|<|=)\s*(.+)$"),
-            re.compile(r"^(\w+)\s+IN\s*\((.*)\)$"),
+            re.compile(r"^(.+?)\s*(>=|<=|!=|>|<|=)\s*(.+)$"),
+            re.compile(r"^([^<>=]+?)\s+IN\s*\((.*)\)$"),
         )
     return _WHERE_PATTERNS
 

@@ -34,13 +34,13 @@ impl InputLimits {
         }
     }
 
-    /// Counts top-level keys before parsing, so a hostile object costs no
+    /// Counts keys, except inside lists, before parsing, so a hostile object costs no
     /// allocation.
     pub(crate) fn check_json_fields(&self, line: &[u8]) -> Result<()> {
         if self.max_fields.is_none() {
             return Ok(());
         }
-        let (mut depth, mut count) = (0usize, 0usize);
+        let (mut lists, mut count) = (0usize, 0usize);
         let (mut in_string, mut escape) = (false, false);
         for &c in line {
             if in_string {
@@ -55,9 +55,9 @@ impl InputLimits {
             }
             match c {
                 b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                b':' if depth == 1 => {
+                b'[' => lists += 1,
+                b']' => lists = lists.saturating_sub(1),
+                b':' if lists == 0 => {
                     self.check_field(count)?;
                     count += 1;
                 }

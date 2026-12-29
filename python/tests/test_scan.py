@@ -699,6 +699,39 @@ del marker, result
 gc.collect()
 check('CPython caller-created cycles are collected', reference() is None, True)
 
+# Nested JSON: members of objects are columns, lists are JSON text.
+import os
+import tempfile
+nested = [
+    '{"id":1,"user":{"name":"Ada","address":{"city":"London"}},"tags":["a", "b"]}',
+    '{"user":{"address":{"city":"Oslo"}},"id":2,"tags":null}',
+    '{"id":3,"user":null,"new":{"x":1}}',
+]
+with tempfile.TemporaryDirectory() as directory:
+    for suffix, text in [('ndjson', '\n'.join(nested)), ('json', '[' + ','.join(nested) + ']')]:
+        path = os.path.join(directory, 'nested.' + suffix)
+        with open(path, 'w') as f:
+            f.write(text)
+        city = 'user.address.city'
+        check(f'nested {suffix}: rows', list(libscanio.scan(path)), [
+            {'id': '1', 'user.name': 'Ada', city: 'London', 'tags': '["a", "b"]'},
+            {'id': '2', 'user.name': '', city: 'Oslo', 'tags': ''},
+            {'id': '3', 'user.name': '', city: '', 'tags': ''},
+        ])
+        check(f'nested {suffix}: where', libscanio.count(path, where=city + ' = Oslo'), 1)
+        check(f'nested {suffix}: IN', list(libscanio.scan(path, columns=['id'], where=city + ' IN (Oslo, Rome)')), [{'id': '2'}])
+        check(f'nested {suffix}: group_by', list(libscanio.group_by(path, city, 'id')), ['London', 'Oslo', ''])
+        check(f'nested {suffix}: topk', [r[city] for r in libscanio.topk(path, 'id', 2)], ['', 'Oslo'])
+
+# A column in a filter can have any name that has no operator in it.
+with tempfile.TemporaryDirectory() as directory:
+    path = os.path.join(directory, 'names.csv')
+    with open(path, 'w') as f:
+        f.write('First Name,e-mail\nAda,a=b\nBob,c\n')
+    check('where: name with a space', libscanio.count(path, where='First Name = Ada'), 1)
+    check('where: name with a dash', libscanio.count(path, where='e-mail=a=b AND First Name IN (Ada, Eve)'), 1)
+    check_raises('where: unknown name', lambda: libscanio.count(path, where='Last Name = Ada'))
+
 # group_by gives the same groups in every format, with and without a filter.
 import os
 import tempfile

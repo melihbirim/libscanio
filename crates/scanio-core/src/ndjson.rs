@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::json::{JsonFields, JsonHeader, Nested};
+use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
@@ -103,10 +103,7 @@ impl NdjsonScanner {
         };
         self.limits.check_json_fields(line)?;
         if !self.fields.read_in_order(line, &self.header, self.want) {
-            self.fields.read(line, &self.header, self.want, Nested::Reject).map_err(|e| match e {
-                Error::NestedValueNotSupported => e,
-                _ => Error::InvalidJson,
-            })?;
+            self.fields.read(line, &self.header, self.want).map_err(|_| Error::InvalidJson)?;
         }
         Ok(true)
     }
