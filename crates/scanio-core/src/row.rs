@@ -1,0 +1,113 @@
+//! A borrowed row.
+
+/// High bit of [`Span::start`]: the field lives in the side buffer, not in the
+/// record.
+const ALT: usize = 1 << (usize::BITS - 1);
+
+/// Where one field is.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Span {
+    start: usize,
+    len: usize,
+}
+
+impl Span {
+    pub(crate) const EMPTY: Span = Span { start: 0, len: 0 };
+
+    #[inline]
+    pub(crate) fn line(start: usize, end: usize) -> Span {
+        Span { start, len: end - start }
+    }
+
+    #[inline]
+    pub(crate) fn alt(start: usize, end: usize) -> Span {
+        Span { start: start | ALT, len: end - start }
+    }
+}
+
+/// One record. Fields point into the read buffer, or into a side buffer when
+/// they had to be unescaped. Valid until the source advances.
+#[derive(Clone, Copy, Debug)]
+pub struct Row<'a> {
+    line: &'a [u8],
+    alt: &'a [u8],
+    spans: &'a [Span],
+}
+
+impl<'a> Row<'a> {
+    #[inline]
+    pub(crate) fn new(line: &'a [u8], alt: &'a [u8], spans: &'a [Span]) -> Row<'a> {
+        Row { line, alt, spans }
+    }
+
+    #[inline]
+    pub(crate) fn parts(&self) -> (&'a [u8], &'a [u8], &'a [Span]) {
+        (self.line, self.alt, self.spans)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// The field at `index`, or `None` if this row is shorter than that.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&'a [u8]> {
+        self.spans.get(index).map(|s| self.resolve(*s))
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self, s: Span) -> &'a [u8] {
+        if s.start & ALT == 0 {
+            &self.line[s.start..s.start + s.len]
+        } else {
+            let start = s.start & !ALT;
+            &self.alt[start..start + s.len]
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + '_ {
+        self.spans.iter().map(|s| self.resolve(*s))
+    }
+
+    pub fn to_owned_row(&self) -> OwnedRow {
+        let mut row = OwnedRow { data: Vec::with_capacity(self.iter().map(<[u8]>::len).sum()), ends: Vec::with_capacity(self.len()) };
+        for f in self.iter() {
+            row.data.extend_from_slice(f);
+            row.ends.push(row.data.len());
+        }
+        row
+    }
+}
+
+/// A copy of a row, in two allocations however many fields it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedRow {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl OwnedRow {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(index)?;
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        Some(&self.data[start..end])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+}

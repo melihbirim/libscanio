@@ -22,7 +22,7 @@ typedef struct {
 } Context;
 
 static PyObject *rule_name(Context *ctx, Slice s) {
-    /* Rule strings are immutable static slices in Zig, stable for the call. */
+    /* Rule strings are immutable static slices in the core, stable for the call. */
     for (size_t i = 0; i < ctx->rule_count; i++)
         if (ctx->rule_ptrs[i] == s.ptr) return Py_NewRef(ctx->rules[i]);
     PyObject *value = text(s);
@@ -163,7 +163,7 @@ static PyObject *build_mode(PyObject *self, PyObject *ignored) {
 
 static PyMethodDef methods[] = {
     API_METHODS
-    {"build_mode", build_mode, METH_NOARGS, "Optimization mode of the statically linked Zig validator."},
+    {"build_mode", build_mode, METH_NOARGS, "Optimization mode of the statically linked core."},
     {"validate", validate, METH_VARARGS, "Validate borrowed bytes/path; build only rejected Python rows."},
     {NULL, NULL, 0, NULL}
 };

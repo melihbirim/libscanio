@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.88"
+license-file = "LICENSE.md"
+repository = "https://github.com/melihbirim/libscanio"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# The tests scan millions of bytes. Overflow and debug checks stay on.
+[profile.dev]
+opt-level = 1

@@ -1,7 +1,7 @@
 # libscanio
 
 Stream CSV, NDJSON, and flat JSON files, filter rows, and validate data with a
-Zig engine exposed through a CPython extension.
+Rust engine exposed through a CPython extension.
 
 ## Install
 
@@ -11,7 +11,7 @@ pip install libscanio==0.2.2
 
 Prebuilt wheels support CPython 3.10–3.14 on Linux x64/ARM64 (glibc 2.28+),
 Windows x64, and macOS 14+ on Intel and Apple Silicon. A matching wheel needs
-no Zig installation or C compiler. Alpine/musl, Windows ARM64, and PyPy are
+no Rust installation or C compiler. Alpine/musl, Windows ARM64, and PyPy are
 not included in this release.
 
 No third-party Python runtime dependencies.
@@ -108,7 +108,7 @@ and nested JSON are not supported. Native calls currently hold the Python GIL.
 - [Validation guide](https://github.com/melihbirim/libscanio/blob/main/docs/UPLOAD_VALIDATION.md)
 - [Issues](https://github.com/melihbirim/libscanio/issues)
 
-Source builds require the full repository checkout, Zig 0.15.2, CPython
+Source builds require the full repository checkout, Rust 1.88 or later, CPython
 headers, setuptools, and a C compiler. From the repository root, run
 `python -m pip install ./python`.
 

@@ -1,0 +1,22 @@
+[package]
+name = "scanio-node"
+description = "Node.js addon behind node/index.js"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "scanio_node"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi6"] }
+napi-derive = { version = "3", default-features = false }
+scanio-core = { path = "../scanio-core" }
+
+[build-dependencies]
+napi-build = "2"

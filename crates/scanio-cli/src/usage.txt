@@ -1,0 +1,32 @@
+usage: scanio <file> [options]
+
+  --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
+                      OP is one of = != > >= < <=
+  --columns <a,b,c>   only these columns, in this order
+  --limit <n>         stop after n matching rows
+  --count             print just the number of matching rows
+  --not               invert --where: emit the rows it REJECTS
+  --format <fmt>      csv (default) or ndjson
+  --group-by <col>    group by this column (requires --agg)
+  --agg <col>         aggregate this column: count/sum/min/max/avg per group
+  --help
+
+Import validation:
+  --validate <file>   JSON schema, keyed by column name:
+                        {"id": {"type": "integer", "required": true},
+                         "amount": {"type": "float", "min": 0}}
+                      Prints a JSON report; exits 1 if any row failed.
+  --valid             ...and instead stream only the rows that passed
+  --invalid           ...or only the rows that failed
+  --max-errors <n>    how many failures the report LISTS (default 100).
+                      Counts are always complete; 0 means no limit.
+
+Report mode is a gate: it exits 1 if any row failed, so it drops
+straight into a script. The two row modes are filters and exit 0
+whenever they ran, so a pipeline under `set -e` is not aborted by
+the very rejects it asked to see. --validate does not combine with
+--where/--columns/--limit/--count.
+
+Reads CSV, NDJSON and JSON arrays; the format is inferred from the
+file extension. Output streams as it is found, so memory stays flat
+regardless of how much matches.

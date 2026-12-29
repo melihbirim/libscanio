@@ -1,0 +1,316 @@
+//! Filter, projection and limit over a CSV or JSON source.
+
+use std::cmp::Ordering;
+use std::path::Path;
+
+use crate::error::Result;
+use crate::limits::InputLimits;
+use crate::ndjson::{NdjsonOptions, NdjsonScanner};
+use crate::number::parse_numeric;
+use crate::reader::DEFAULT_CHUNK_SIZE;
+use crate::row::{Row, Span};
+use crate::scanner::{Scanner, ScannerOptions};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    In,
+}
+
+/// A value to compare fields with, and its number if it has one.
+#[derive(Clone, Debug)]
+struct Operand {
+    text: Vec<u8>,
+    number: Option<f64>,
+}
+
+impl Operand {
+    fn new(text: impl Into<Vec<u8>>) -> Operand {
+        let text = text.into();
+        Operand { number: parse_numeric(&text), text }
+    }
+
+    /// Numeric if both sides are numbers, otherwise byte order.
+    #[inline]
+    fn compare(&self, field: &[u8]) -> Ordering {
+        if let Some(n) = self.number {
+            if let Some(f) = parse_numeric(field) {
+                return f.partial_cmp(&n).unwrap_or(Ordering::Equal);
+            }
+        }
+        field.cmp(&self.text)
+    }
+
+    /// `compare(field).is_eq()`, but most different texts already differ in
+    /// length.
+    #[inline]
+    fn equals(&self, field: &[u8]) -> bool {
+        if self.number.is_some() { self.compare(field).is_eq() } else { field == self.text }
+    }
+}
+
+/// One condition on one column. A row without the column does not match.
+#[derive(Clone, Debug)]
+pub struct Predicate {
+    pub(crate) column: usize,
+    op: Op,
+    /// One operand, or any number of them for [`Op::In`].
+    operands: Vec<Operand>,
+}
+
+impl Predicate {
+    pub fn new(column: usize, op: Op, value: impl Into<Vec<u8>>) -> Predicate {
+        Predicate { column, op, operands: vec![Operand::new(value)] }
+    }
+
+    pub fn is_in<V: Into<Vec<u8>>>(column: usize, values: impl IntoIterator<Item = V>) -> Predicate {
+        Predicate { column, op: Op::In, operands: values.into_iter().map(Operand::new).collect() }
+    }
+
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    #[inline]
+    fn accepts(&self, field: &[u8]) -> bool {
+        let Some(operand) = self.operands.first() else { return false };
+        match self.op {
+            Op::Eq => operand.equals(field),
+            Op::Neq => !operand.equals(field),
+            Op::In => self.operands.iter().any(|o| o.equals(field)),
+            Op::Gt => operand.compare(field).is_gt(),
+            Op::Gte => operand.compare(field).is_ge(),
+            Op::Lt => operand.compare(field).is_lt(),
+            Op::Lte => operand.compare(field).is_le(),
+        }
+    }
+}
+
+/// Whether `row` meets all of `predicates`. `negate` inverts the whole answer.
+#[inline]
+pub fn matches(row: Row<'_>, predicates: &[Predicate], negate: bool) -> bool {
+    predicates.iter().all(|p| row.get(p.column).is_some_and(|f| p.accepts(f))) != negate
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Csv,
+    /// Newline-delimited JSON, or a JSON array of objects.
+    Ndjson,
+}
+
+impl Format {
+    /// By file name: `.ndjson`, `.jsonl` and `.json` are JSON, the rest is CSV.
+    pub fn of(path: &Path) -> Format {
+        let name = path.as_os_str().as_encoded_bytes();
+        if [&b".ndjson"[..], b".jsonl", b".json"].iter().any(|s| name.ends_with(s)) {
+            Format::Ndjson
+        } else {
+            Format::Csv
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QueryOptions {
+    pub limits: InputLimits,
+    /// Which columns to return, in this order. All of them by default.
+    pub columns: Option<Vec<usize>>,
+    pub predicates: Vec<Predicate>,
+    pub negate: bool,
+    pub limit: Option<usize>,
+    /// Taken from the file name by default.
+    pub format: Option<Format>,
+    pub delimiter: Option<u8>,
+    pub chunk_size: Option<usize>,
+    pub stop_after_column: Option<usize>,
+}
+
+enum Source {
+    Csv(Box<Scanner>),
+    Ndjson(Box<NdjsonScanner>),
+}
+
+impl Source {
+    #[inline]
+    fn advance(&mut self) -> Result<bool> {
+        match self {
+            Source::Csv(s) => s.advance(),
+            Source::Ndjson(s) => s.advance(),
+        }
+    }
+
+    #[inline]
+    fn row(&self) -> Row<'_> {
+        match self {
+            Source::Csv(s) => s.row(),
+            Source::Ndjson(s) => s.row(),
+        }
+    }
+}
+
+pub struct Query {
+    source: Source,
+    columns: Option<Vec<usize>>,
+    predicates: Vec<Predicate>,
+    negate: bool,
+    limit: usize,
+    returned: usize,
+    projected: Vec<Span>,
+}
+
+impl Query {
+    pub fn open(path: impl AsRef<Path>, options: QueryOptions) -> Result<Query> {
+        let path = path.as_ref();
+        let source = match options.format.unwrap_or_else(|| Format::of(path)) {
+            Format::Csv => Source::Csv(Box::new(Scanner::open(path, options.csv())?)),
+            Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::open(path, options.ndjson())?)),
+        };
+        Ok(Self::new(source, options))
+    }
+
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>, format: Format, options: QueryOptions) -> Result<Query> {
+        let source = match format {
+            Format::Csv => Source::Csv(Box::new(Scanner::from_bytes(bytes, options.csv())?)),
+            Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::from_bytes(bytes, options.ndjson())?)),
+        };
+        Ok(Self::new(source, options))
+    }
+
+    fn new(source: Source, options: QueryOptions) -> Query {
+        Query {
+            source,
+            columns: options.columns,
+            predicates: options.predicates,
+            negate: options.negate,
+            limit: options.limit.unwrap_or(usize::MAX),
+            returned: 0,
+            projected: Vec::new(),
+        }
+    }
+
+    pub fn header(&self) -> &[Vec<u8>] {
+        match &self.source {
+            Source::Csv(s) => s.header(),
+            Source::Ndjson(s) => s.header(),
+        }
+    }
+
+    /// The first column called `name`.
+    pub fn column_index(&self, name: &[u8]) -> Option<usize> {
+        self.header().iter().position(|h| h == name)
+    }
+
+    /// Which columns [`Query::row`] returns, if not all of them.
+    pub fn columns(&self) -> Option<&[usize]> {
+        self.columns.as_deref()
+    }
+
+    /// The setters exist because column names are only known once the source is
+    /// open. They apply from the next row on.
+    pub fn set_columns(&mut self, columns: Option<Vec<usize>>) {
+        self.columns = columns;
+    }
+
+    pub fn set_predicates(&mut self, predicates: Vec<Predicate>, negate: bool) {
+        self.predicates = predicates;
+        self.negate = negate;
+    }
+
+    pub fn set_limit(&mut self, limit: Option<usize>) {
+        self.limit = limit.unwrap_or(usize::MAX);
+    }
+
+    /// Moves to the next matching row. `false` when there are no more.
+    #[inline]
+    pub fn advance(&mut self) -> Result<bool> {
+        if self.returned >= self.limit {
+            return Ok(false);
+        }
+        while self.source.advance()? {
+            let row = self.source.row();
+            if !matches(row, &self.predicates, self.negate) {
+                continue;
+            }
+            self.returned += 1;
+            if let Some(columns) = &self.columns {
+                let (_, _, spans) = row.parts();
+                self.projected.clear();
+                self.projected.extend(columns.iter().map(|&c| spans.get(c).copied().unwrap_or(Span::EMPTY)));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The row [`Query::advance`] moved to.
+    #[inline]
+    pub fn row(&self) -> Row<'_> {
+        let row = self.source.row();
+        if self.columns.is_none() {
+            return row;
+        }
+        let (line, alt, _) = row.parts();
+        Row::new(line, alt, &self.projected)
+    }
+
+    /// Whether the current record is all ASCII, which makes every field valid
+    /// UTF-8.
+    pub(crate) fn is_ascii(&self) -> bool {
+        match &self.source {
+            Source::Csv(s) => s.line().is_ascii(),
+            Source::Ndjson(s) => s.line().is_ascii(),
+        }
+    }
+
+    /// Consumes and counts the remaining matching rows. Rows are only parsed if
+    /// something depends on their content.
+    pub fn count(&mut self) -> Result<usize> {
+        if self.predicates.is_empty() && !self.negate && self.limit == usize::MAX {
+            return match &mut self.source {
+                Source::Csv(s) => s.count_remaining(),
+                Source::Ndjson(s) => s.count_remaining(),
+            };
+        }
+        let mut n = 0;
+        while self.returned < self.limit && self.source.advance()? {
+            if matches(self.source.row(), &self.predicates, self.negate) {
+                n += 1;
+                self.returned += 1;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl QueryOptions {
+    fn csv(&self) -> ScannerOptions {
+        ScannerOptions {
+            limits: self.limits,
+            delimiter: self.delimiter.unwrap_or(b','),
+            chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
+            stop_after_column: self.stop_after_column,
+        }
+    }
+
+    fn ndjson(&self) -> NdjsonOptions {
+        NdjsonOptions {
+            limits: self.limits,
+            chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
+            stop_after_column: self.stop_after_column,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Predicate {
+    pub(crate) fn describe(&self) -> String {
+        let values: Vec<_> = self.operands.iter().map(|o| String::from_utf8_lossy(&o.text)).collect();
+        format!("{} {:?} [{}]", self.column, self.op, values.join("|"))
+    }
+}

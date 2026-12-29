@@ -1,0 +1,14 @@
+[package]
+name = "scanio-core"
+description = "Streaming CSV and NDJSON scan, filter, aggregate and validate in bounded memory"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+memchr = "2"
+ryu = "1.0.23"
+
+[lints.rust]
+unsafe_code = "forbid"

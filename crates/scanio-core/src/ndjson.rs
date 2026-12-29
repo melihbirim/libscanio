@@ -1,0 +1,165 @@
+//! Streaming scanner for newline-delimited JSON and for one JSON array of
+//! objects.
+
+use std::path::Path;
+
+use crate::error::{Error, Result};
+use crate::json::{JsonFields, JsonHeader, Nested};
+use crate::limits::InputLimits;
+use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
+use crate::row::Row;
+
+#[derive(Clone, Copy, Debug)]
+pub struct NdjsonOptions {
+    pub limits: InputLimits,
+    pub chunk_size: usize,
+    /// Rows end after this column.
+    pub stop_after_column: Option<usize>,
+}
+
+impl Default for NdjsonOptions {
+    fn default() -> Self {
+        NdjsonOptions { limits: InputLimits::UNLIMITED, chunk_size: DEFAULT_CHUNK_SIZE, stop_after_column: None }
+    }
+}
+
+/// Reads one object at a time. The keys of the first object are the header, and
+/// that object is also the first row.
+pub struct NdjsonScanner {
+    reader: ChunkReader,
+    limits: InputLimits,
+    is_array: bool,
+    header: JsonHeader,
+    want: usize,
+    /// The first record, kept until it has been returned as a row.
+    first: Vec<u8>,
+    first_used: bool,
+    /// `None` while the current row is `first`.
+    record: Option<Record>,
+    fields: JsonFields,
+    failed: Option<Error>,
+}
+
+impl NdjsonScanner {
+    pub fn open(path: impl AsRef<Path>, options: NdjsonOptions) -> Result<NdjsonScanner> {
+        Self::start(ChunkReader::open(path.as_ref(), options.chunk_size)?, options)
+    }
+
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>, options: NdjsonOptions) -> Result<NdjsonScanner> {
+        Self::start(ChunkReader::from_bytes(bytes.into(), options.chunk_size)?, options)
+    }
+
+    fn start(mut reader: ChunkReader, options: NdjsonOptions) -> Result<NdjsonScanner> {
+        let limits = options.limits;
+        reader.fill()?;
+        let is_array = starts_an_array(reader.pending());
+        let first = next_record(&mut reader, is_array, &limits)?.ok_or(Error::EmptyFile)?;
+        let first = reader.get(first);
+        limits.check_json_fields(first)?;
+        let header = JsonHeader::from_object(first).map_err(|_| Error::InvalidJson)?;
+        let columns = header.names.len();
+        Ok(NdjsonScanner {
+            first: first.to_vec(),
+            reader,
+            limits,
+            is_array,
+            header,
+            want: options.stop_after_column.map_or(columns, |s| s.saturating_add(1).min(columns)),
+            first_used: false,
+            record: None,
+            fields: JsonFields::default(),
+            failed: None,
+        })
+    }
+
+    pub fn header(&self) -> &[Vec<u8>] {
+        &self.header.names
+    }
+
+    /// Moves to the next row. `false` at the end of the input.
+    #[inline]
+    pub fn advance(&mut self) -> Result<bool> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        let r = self.try_advance();
+        if let Err(e @ (Error::RecordTooLarge | Error::TooManyFields)) = r {
+            self.failed = Some(e);
+        }
+        r
+    }
+
+    fn try_advance(&mut self) -> Result<bool> {
+        if self.first_used {
+            self.record = next_record(&mut self.reader, self.is_array, &self.limits)?;
+            if self.record.is_none() {
+                return Ok(false);
+            }
+        }
+        self.first_used = true;
+        let line = match self.record {
+            Some(r) => self.reader.get(r),
+            None => &self.first,
+        };
+        self.limits.check_json_fields(line)?;
+        if !self.fields.read_in_order(line, &self.header, self.want) {
+            self.fields.read(line, &self.header, self.want, Nested::Reject).map_err(|e| match e {
+                Error::NestedValueNotSupported => e,
+                _ => Error::InvalidJson,
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// The row [`NdjsonScanner::advance`] moved to.
+    #[inline]
+    pub fn row(&self) -> Row<'_> {
+        self.fields.row(self.line())
+    }
+
+    /// The current record as it is in the file.
+    pub fn line(&self) -> &[u8] {
+        match self.record {
+            Some(r) => self.reader.get(r),
+            None => &self.first,
+        }
+    }
+
+    /// Consumes and counts the remaining records without parsing them.
+    pub fn count_remaining(&mut self) -> Result<usize> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        let mut n = 0;
+        if self.limits.enabled() {
+            while self.advance()? {
+                n += 1;
+            }
+            return Ok(n);
+        }
+        if !self.first_used {
+            self.first_used = true;
+            n += 1;
+        }
+        if !self.is_array {
+            return Ok(n + self.reader.count_lines()?);
+        }
+        while self.reader.next_object(&self.limits)?.is_some() {
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+fn next_record(reader: &mut ChunkReader, is_array: bool, limits: &InputLimits) -> Result<Option<Record>> {
+    if is_array {
+        reader.next_object(limits)
+    } else {
+        reader.next_line(limits)
+    }
+}
+
+/// Whether the first byte that is not white space opens an array.
+pub(crate) fn starts_an_array(data: &[u8]) -> bool {
+    data.iter().find(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r')) == Some(&b'[')
+}

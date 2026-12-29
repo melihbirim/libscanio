@@ -1,5 +1,5 @@
 """Tests for libscanio's Python binding — the actual dlopen() path via
-ctypes, same reasoning as examples/smoke_test.py: passing Zig tests does
+ctypes, same reasoning as examples/smoke_test.py: passing Rust tests does
 not prove the built shared library works for a real consumer.
 
 No pytest dependency: plain asserts, same convention as csvql's own
@@ -92,7 +92,7 @@ try:
     # value bytes, the predicate array, the options struct) go out of
     # scope and get freed the instant the open helper returned, since
     # nothing kept them referenced for the rest of the generator's life.
-    # Zig's Predicate.value is a slice VIEW into that memory, not a copy
+    # the engine may view that memory rather than copy it
     # — reading it after it's freed is undefined behavior. This was
     # invisible on tiny fixtures (freed bytes often aren't overwritten
     # before the next read, by luck) and only showed up reliably at
@@ -185,7 +185,7 @@ finally:
 # NDJSON and JSON-array coverage — real gap until now: format inference
 # (.ndjson/.jsonl/.json -> the NDJSON scanner, sniffed from content for
 # .json specifically) happens at the C ABI level with no format option
-# exposed to Python at all, so this was "should work, per the Zig-level
+# exposed to Python at all, so this was "should work, per the core-level
 # tests" rather than actually verified through ctypes/dlopen(). Same
 # fixture shape as the CSV tests above, for direct comparison.
 ndjson_tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".ndjson", delete=False)
@@ -342,7 +342,7 @@ finally:
     os.unlink(BADQ_P)
 
 # ---------------------------------------------------------------------
-# Import validation. The rules live in Zig, so these tests are also the
+# Import validation. The rules live in the core, so these tests are also the
 # Python client's half of the promise that Node gets the same answers —
 # tests/differential_test.py checks the two against each other directly.
 VAL_P = "_test_validate.csv"

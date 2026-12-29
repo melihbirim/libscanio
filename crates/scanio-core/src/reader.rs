@@ -1,0 +1,261 @@
+//! Chunked reading, one record at a time, in constant memory.
+
+use std::fs::File;
+use std::io::{self, Cursor, Read};
+use std::path::Path;
+
+use memchr::memchr;
+
+use crate::error::{Error, Result};
+use crate::limits::InputLimits;
+
+pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
+enum Input {
+    File(File),
+    Bytes(Cursor<Vec<u8>>),
+}
+
+/// Where the current record is. Records that fit in one chunk stay in the
+/// chunk; the others are assembled in `joined`.
+#[derive(Clone, Copy)]
+pub(crate) enum Record {
+    Chunk { start: usize, end: usize },
+    Joined { end: usize },
+}
+
+pub(crate) struct ChunkReader {
+    input: Input,
+    chunk: Vec<u8>,
+    len: usize,
+    pos: usize,
+    eof: bool,
+    joined: Vec<u8>,
+}
+
+/// Follows one JSON object from its `{` to the matching `}`.
+#[derive(Default)]
+pub(crate) struct ObjectScan {
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+}
+
+impl ObjectScan {
+    pub(crate) fn started(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Consumes bytes of an object that has started. Returns the position after
+    /// the closing brace, or `None` if `data` ends first.
+    pub(crate) fn find_end(&mut self, data: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < data.len() {
+            if self.escape {
+                self.escape = false;
+                i += 1;
+                continue;
+            }
+            if self.in_string {
+                i += memchr::memchr2(b'"', b'\\', &data[i..])?;
+                if data[i] == b'"' {
+                    self.in_string = false;
+                } else {
+                    self.escape = true;
+                }
+            } else {
+                i += memchr::memchr3(b'"', b'{', b'}', &data[i..])?;
+                match data[i] {
+                    b'"' => self.in_string = true,
+                    b'{' => self.depth += 1,
+                    _ => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn start(&mut self) {
+        *self = ObjectScan { depth: 1, ..Default::default() };
+    }
+}
+
+impl ChunkReader {
+    pub(crate) fn open(path: &Path, chunk_size: usize) -> Result<ChunkReader> {
+        if chunk_size == 0 {
+            return Err(Error::InvalidChunkSize);
+        }
+        let file = File::open(path)?;
+        if file.metadata()?.len() == 0 {
+            return Err(Error::EmptyFile);
+        }
+        Ok(Self::new(Input::File(file), chunk_size))
+    }
+
+    pub(crate) fn from_bytes(bytes: Vec<u8>, chunk_size: usize) -> Result<ChunkReader> {
+        if chunk_size == 0 {
+            return Err(Error::InvalidChunkSize);
+        }
+        if bytes.is_empty() {
+            return Err(Error::EmptyFile);
+        }
+        Ok(Self::new(Input::Bytes(Cursor::new(bytes)), chunk_size))
+    }
+
+    fn new(input: Input, chunk_size: usize) -> ChunkReader {
+        ChunkReader { input, chunk: vec![0; chunk_size], len: 0, pos: 0, eof: false, joined: Vec::new() }
+    }
+
+    pub(crate) fn fill(&mut self) -> Result<()> {
+        let n = loop {
+            let read = match &mut self.input {
+                Input::File(f) => f.read(&mut self.chunk),
+                Input::Bytes(b) => b.read(&mut self.chunk),
+            };
+            match read {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.len = n;
+        self.pos = 0;
+        self.eof |= n == 0;
+        Ok(())
+    }
+
+    /// What has been read but not consumed.
+    pub(crate) fn pending(&self) -> &[u8] {
+        &self.chunk[self.pos..self.len]
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, record: Record) -> &[u8] {
+        match record {
+            Record::Chunk { start, end } => &self.chunk[start..end],
+            Record::Joined { end } => &self.joined[..end],
+        }
+    }
+
+    /// The next line without its line ending.
+    #[inline]
+    pub(crate) fn next_line(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
+        self.joined.clear();
+        loop {
+            if self.pos < self.len {
+                let (start, rest) = (self.pos, &self.chunk[self.pos..self.len]);
+                let newline = memchr(b'\n', rest);
+                let part = &rest[..newline.unwrap_or(rest.len())];
+                limits.check_record(self.joined.len(), part.len())?;
+                if newline.is_some() {
+                    self.pos = start + part.len() + 1;
+                    if self.joined.is_empty() {
+                        return Ok(Some(Record::Chunk { start, end: start + without_cr(part) }));
+                    }
+                    self.joined.extend_from_slice(part);
+                    return Ok(Some(Record::Joined { end: without_cr(&self.joined) }));
+                }
+                self.joined.extend_from_slice(part);
+                self.pos = self.len;
+            }
+            if self.eof {
+                if self.joined.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(Record::Joined { end: without_cr(&self.joined) }));
+            }
+            self.fill()?;
+        }
+    }
+
+    /// The next `{...}` of a JSON array. `None` at the closing `]`.
+    pub(crate) fn next_object(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
+        self.joined.clear();
+        let mut scan = ObjectScan::default();
+        loop {
+            let mut start = self.pos;
+            if !scan.started() {
+                match memchr::memchr2(b'{', b']', self.pending()) {
+                    None => self.pos = self.len,
+                    Some(i) if self.chunk[start + i] == b']' => {
+                        self.pos += i + 1;
+                        return Ok(None);
+                    }
+                    Some(i) => {
+                        start += i;
+                        self.pos = start + 1;
+                        scan.start();
+                    }
+                }
+            }
+            if scan.started() {
+                let end = scan.find_end(&self.chunk[self.pos..self.len]);
+                self.pos = end.map_or(self.len, |e| self.pos + e);
+                let part = &self.chunk[start..self.pos];
+                limits.check_record(self.joined.len(), part.len())?;
+                if end.is_some() && self.joined.is_empty() {
+                    return Ok(Some(Record::Chunk { start, end: self.pos }));
+                }
+                self.joined.extend_from_slice(part);
+                if end.is_some() {
+                    return Ok(Some(Record::Joined { end: self.joined.len() }));
+                }
+            }
+            if self.eof {
+                return if scan.started() { Err(Error::InvalidJson) } else { Ok(None) };
+            }
+            self.fill()?;
+        }
+    }
+
+    /// Consumes the rest of the input and counts its lines.
+    pub(crate) fn count_lines(&mut self) -> Result<usize> {
+        let mut lines = LineCount::default();
+        loop {
+            if self.pos >= self.len {
+                if self.eof {
+                    break;
+                }
+                self.fill()?;
+                if self.len == 0 {
+                    break;
+                }
+            }
+            lines.add(self.pending());
+            self.pos = self.len;
+        }
+        Ok(lines.total())
+    }
+}
+
+/// Counts lines over a run of chunks. A last line without a newline counts.
+#[derive(Default)]
+pub(crate) struct LineCount {
+    newlines: usize,
+    unfinished: bool,
+}
+
+impl LineCount {
+    pub(crate) fn add(&mut self, data: &[u8]) {
+        if let Some(&last) = data.last() {
+            self.newlines += memchr::memchr_iter(b'\n', data).count();
+            self.unfinished = last != b'\n';
+        }
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.newlines + self.unfinished as usize
+    }
+}
+
+/// The length of `line` without one trailing carriage return.
+#[inline]
+pub(crate) fn without_cr(line: &[u8]) -> usize {
+    line.len() - (line.last() == Some(&b'\r')) as usize
+}

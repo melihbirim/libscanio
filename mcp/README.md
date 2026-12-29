@@ -7,7 +7,7 @@ This package is a thin wrapper, on purpose — no filtering/formatting/AI-specif
 ## Setup
 
 ```bash
-zig build c-lib -Doptimize=ReleaseFast   # from the repo root — builds the .dylib/.so this depends on
+(cd python && python3 setup.py build_ext --inplace)   # from the repo root — builds the extension this depends on
 cd mcp
 python3 -m venv .venv
 .venv/bin/pip install -e .
