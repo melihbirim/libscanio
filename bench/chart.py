@@ -27,7 +27,10 @@ def results(paths):
     for path in paths:
         engines = []
         with open(path, encoding="utf-8") as f:
-            about = about or f.readline().strip().rstrip(",")
+            first = f.readline().strip().rstrip(",")
+            if first.startswith("libscanio reads CSV"):  # compare.py --parquet
+                first = "libscanio on CSV, the others on Parquet. " + f.readline().strip().rstrip(",")
+            about = about or first
             for line in f:
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
                 if cells[0] == "query":
@@ -71,7 +74,7 @@ def main(title, target, *paths):
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" role="img" aria-label="{escape(title)}: time per query and peak memory">',
            f"<style>{STYLE}</style>", f'<rect class="bg" width="{WIDTH}" height="{height}" rx="6"/>',
            f'<text class="title" x="24" y="34">{escape(title)}: time per query, shorter is better</text>',
-           f'<text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi CSV, 51 columns. Every engine returned the same answer.</text>']
+           f'<text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Every engine returned the same answer.</text>']
     for i, p in enumerate(panels):
         out += panel(24 + (i % 2) * (PANEL + GAP), TOP + (i // 2) * step, *p)
     out.append(f'<text class="soft" x="24" y="{height - 16}">{escape(about)}</text></svg>')
