@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "libscanio"
-version = "0.2.2"
+version = "0.3.0"
 description = "Scan, filter and validate huge CSV, NDJSON and JSON files without loading them into memory. Streaming engine written in Rust"
 readme = "README.md"
 license = { text = "Apache-2.0" }
