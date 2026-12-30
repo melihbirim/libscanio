@@ -1,0 +1,32 @@
+# Temporary: is the CSV splitting of c15f2e7 also faster on ARM?
+name: ARM bench
+on:
+  push:
+    branches: [feature/gallant-wozniak-f7ptx6]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install setuptools wheel
+      - name: Build
+        run: |
+          git worktree add ../before c15f2e7~1
+          git worktree add ../after c15f2e7
+          for d in ../before ../after .; do (cd $d/python && python setup.py build_ext --inplace) > build.log 2>&1 || { tail -40 build.log; exit 1; }; done
+      - name: CPU
+        run: lscpu 2>/dev/null | grep -E "Model name|Architecture|^CPU\(s\)" || sysctl -n machdep.cpu.brand_string
+      - name: Time
+        run: python .github/arm_bench.py before=../before/python after=../after/python main=python
