@@ -4,12 +4,13 @@
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::json::{check_object, JsonFields, JsonHeader};
+use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::memory::copy;
 use crate::mistake::Mistake;
 use crate::reader::{is_blank, Blank, ChunkReader, Record, Shape, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
+use crate::syntax::is_object;
 
 #[derive(Clone, Debug)]
 pub struct NdjsonOptions {
@@ -192,7 +193,7 @@ impl NdjsonScanner {
                 Ok(record) => self.record = record,
                 Err(_) => return self.reader.mistake(None),
             }
-            if check_object(self.line()).is_err() {
+            if !is_object(self.line()) {
                 return self.mistake();
             }
         }

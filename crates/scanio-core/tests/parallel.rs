@@ -108,11 +108,11 @@ fn small_files() {
     }
 }
 
-/// A byte order mark, white space before an array and text after it are not data.
+/// A byte order mark and white space around an array are not data.
 #[test]
 fn what_stands_around_the_rows() {
     let space = " \n".repeat(300_000);
-    let after = format!("[{}{{\"a\":3}}]{{\"a\":9}} {{\"a\"", "{\"a\":3},".repeat(99_999));
+    let after = format!("[{}{{\"a\":3}}] \n\t\r\n", "{\"a\":3},".repeat(99_999));
     for (suffix, text, want) in [
         (".csv", "\u{feff}a\n3\n3\n".to_string(), 2),
         (".csv", "\u{feff}\"a\"\r\n3\r\n".into(), 1),
@@ -184,7 +184,17 @@ fn a_json_array_must_end_and_have_only_objects() {
     let many = "{\"a\":1},".repeat(100_000);
     for (text, want) in [
         ("[{\"a\":1},{\"a\":2}]".to_string(), Ok(2)),
-        ("[{\"a\":1} , \n{\"a\":2},]".into(), Ok(2)),
+        ("[{\"a\":1} , \n{\"a\":2} ]\n ".into(), Ok(2)),
+        ("[{\"a\":1},{\"a\":2},]".into(), Err(Error::InvalidJson)),
+        ("[,{\"a\":1}]".into(), Err(Error::InvalidJson)),
+        ("[{\"a\":1},,{\"a\":2}]".into(), Err(Error::InvalidJson)),
+        ("[{\"a\":1} {\"a\":2}]".into(), Err(Error::InvalidJson)),
+        ("[{\"a\":1}] {\"a\":2}".into(), Err(Error::InvalidJson)),
+        ("[{\"a\":1}]]".into(), Err(Error::InvalidJson)),
+        (format!("[{many}{many}]"), Err(Error::InvalidJson)),
+        (format!("[{many},{many}{{\"a\":1}}]"), Err(Error::InvalidJson)),
+        (format!("[{many}{{\"a\":1}}{many}{{\"a\":1}}]"), Err(Error::InvalidJson)),
+        (format!("[{many}{{\"a\":1}}]x"), Err(Error::InvalidJson)),
         (format!("[{many}{{\"a\":1}}]"), Ok(100_001)),
         ("[{\"a\":1},{\"a\":2}".into(), Err(Error::InvalidJson)),
         ("[{\"a\":1},{\"a\":2},\n".into(), Err(Error::InvalidJson)),
@@ -271,7 +281,7 @@ fn every_function_agrees_with_one_thread() {
     for (suffix, text) in [
         (".csv", format!("id,v,k\n{csv}")),
         (".ndjson", json.join("\n")),
-        (".json", format!("[{}] {{\"not\":\"a row\"}}", json.join(","))),
+        (".json", format!("[{}]\n", json.join(","))),
     ] {
         let file = TempFile::new(suffix, &text);
         for options in [QueryOptions::default(), filter(&[Predicate::new(1, Op::Gt, "3")], false), filter(&[Predicate::new(2, Op::Eq, "k4")], true)] {

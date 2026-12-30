@@ -150,7 +150,7 @@ impl LateColumns {
                     (i, 0)
                 }
             };
-            let (value, after) = read_value(line, colon, depth, &mut self.decoded)?;
+            let (value, after) = read_value(line, colon, &mut self.decoded)?;
             pos = after;
             let span = match value {
                 Value::Text(span) => {

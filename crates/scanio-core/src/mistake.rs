@@ -2,6 +2,7 @@
 //! it is strict and not fast.
 
 use crate::json::{decode_string, MAX_DEPTH};
+use crate::syntax::{literal_end, skip_space};
 
 /// Where reading JSON failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,15 +22,13 @@ enum Expect {
     CommaOrEnd,
 }
 
-/// The first mistake in the value that `text` starts with, and its position.
+/// The first mistake in `text`, which should be one value, and its position.
 pub(crate) fn find_mistake(text: &[u8]) -> Option<(usize, &'static str)> {
     let mut open: Vec<u8> = Vec::new();
     let mut expect = Expect::Value;
     let (mut pos, mut before) = (0, 0);
     loop {
-        while text.get(pos).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')) {
-            pos += 1;
-        }
+        pos = skip_space(text, pos);
         let Some(&c) = text.get(pos) else {
             return Some((before, if open.last() == Some(&b'[') { "a list without its closing ]" } else { "an object without its closing }" }));
         };
@@ -77,7 +76,7 @@ pub(crate) fn find_mistake(text: &[u8]) -> Option<(usize, &'static str)> {
                 if pos == at {
                     return Some((before, "expected a value"));
                 }
-                if !is_literal(&text[at..pos]) {
+                if literal_end(text, at) != Some(pos) {
                     return Some((at, "a value that is not a string, a number, true, false or null"));
                 }
                 expect = Expect::CommaOrEnd;
@@ -85,7 +84,8 @@ pub(crate) fn find_mistake(text: &[u8]) -> Option<(usize, &'static str)> {
         }
         before = pos;
         if open.is_empty() {
-            return None;
+            let more = skip_space(text, pos);
+            return (more < text.len()).then_some((more, "text after the end of the object"));
         }
     }
 }
@@ -99,6 +99,7 @@ fn string(text: &[u8], at: usize) -> Result<usize, (usize, &'static str)> {
             Some(b'"') => break,
             Some(b'\\') => pos += 2,
             Some(b'\n' | b'\r') => return Err((at, "a string without its closing quote on the same line")),
+            Some(0..=0x1f) => return Err((at, "a tab or another control character in a string, without an escape")),
             Some(_) => pos += 1,
         }
     }
@@ -108,38 +109,13 @@ fn string(text: &[u8], at: usize) -> Result<usize, (usize, &'static str)> {
     }
 }
 
-fn is_literal(text: &[u8]) -> bool {
-    if matches!(text, b"true" | b"false" | b"null") {
-        return true;
-    }
-    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
-    let s = text.strip_prefix(b"-").unwrap_or(text);
-    let whole = digits(s);
-    if whole == 0 || (whole > 1 && s[0] == b'0') {
-        return false;
-    }
-    let mut s = &s[whole..];
-    if let Some(fraction) = s.strip_prefix(b".") {
-        let n = digits(fraction);
-        if n == 0 {
-            return false;
-        }
-        s = &fraction[n..];
-    }
-    if let [b'e' | b'E', exponent @ ..] = s {
-        let exponent = exponent.strip_prefix(b"+").or(exponent.strip_prefix(b"-")).unwrap_or(exponent);
-        return !exponent.is_empty() && digits(exponent) == exponent.len();
-    }
-    s.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mistakes() {
-        for good in [r#"{}"#, r#"{"a":[1,-0.5e+3,{}],"b":{"c":null}} x"#, "[\n]", r#""\u00e9""#] {
+        for good in [r#"{}"#, r#"{"a":[1,-0.5e+3,{}],"b":{"c":null}} "#, r#"{"a":[NaN,-Infinity]}"#, "[\n]", r#""\u00e9""#] {
             assert_eq!(find_mistake(good.as_bytes()), None, "{good}");
         }
         for (bad, at, what) in [
@@ -156,6 +132,8 @@ mod tests {
             (r#"{"a":"\x"}"#, 5, "a string with a wrong"),
             (r#"{"a":[1"#, 7, "a list without"),
             (r#"{"a":1"#, 6, "an object without"),
+            ("{\"a\":\"x\ty\"}", 5, "a tab or"),
+            (r#"{"a":1} {"b":2}"#, 8, "text after"),
             (r#"{"a":1]"#, 6, "expected a comma or }"),
         ] {
             let (position, text) = find_mistake(bad.as_bytes()).unwrap();

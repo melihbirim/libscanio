@@ -58,13 +58,11 @@ CSV quoting follows RFC 4180 except quoted fields cannot contain a newline
 Rows with more or fewer fields than the header are handled: extras get a
 positional `colN` key, missing ones are absent.
 
-A broken CSV quote or a cut-off JSON record is an error everywhere but in a
-plain `count()`, which does not read the rows. Other mistakes in a JSON record,
-such as `{"a": 1, "c" 3}`, go unnoticed by `scan()`, `scan_array()` and
-`aggregate()` if they come after the last column those need; `validate()` finds
-them. Values without quotes are not checked by any function: `{"a": oops}` and
-`{"a": 01}` are read as text, and `validate()` only notices them if a rule for
-the column does ([issue 11](https://github.com/melihbirim/libscanio/issues/11)).
+A broken CSV quote or a mistake in a JSON record, such as `{"a": 1, "c" 3}`,
+`{"a": oops}` or `{"a": 1,}`, is an error everywhere, also when the query does not
+need that column. Only a plain `count()` does not notice, because it does not read
+the rows. `NaN`, `Infinity` and `-Infinity` are not JSON, but accepted, because
+Python writes them. Lists and objects can be 1,024 levels deep.
 
 ## Quickstart
 
@@ -190,8 +188,8 @@ Blank lines in NDJSON are skipped. A line that is not a JSON object is an
 `InvalidJson` error, never a missing row. Only a plain `count()` does not notice:
 it counts lines without reading them.
 
-A JSON array has to end with `]`. If it does not, or has something other than
-objects in it, that is an `InvalidJson` error. `[]` has no rows and no columns.
+A JSON array has objects with one comma between them, ends with `]`, and nothing
+follows it. Anything else is an `InvalidJson` error, in a plain `count()` too. `[]` has no rows and no columns.
 
 Input has to be a file: a pipe is a `NotAFile` error. CSV lines end with `\n` or
 `\r\n`. With `\r` alone, as on old Macs, it is an `UnsupportedLineEnding` error.

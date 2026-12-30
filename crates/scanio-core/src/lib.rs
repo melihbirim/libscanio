@@ -13,6 +13,7 @@ mod import;
 mod json;
 mod late;
 mod mistake;
+mod syntax;
 mod json_value;
 mod limits;
 pub mod memory;

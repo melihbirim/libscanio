@@ -262,7 +262,7 @@ def nested_checks(directory, seed, seconds):
 # ── fixed cases ──────────────────────────────────────────────────────
 
 LOG = ('{"t":"10:01","level":"error","user":{"id":7}}\n{"t":"10:02","level":"info"}\n'
-       '{"t":"10:03","level":"error","ms":120}\n{"t":"10:04","level":"warn","ms":007}\n')
+       '{"t":"10:03","level":"error","ms":120}\n{"t":"10:04","level":"warn","ms":7}\n')
 
 
 def fixed_checks(d):
@@ -271,9 +271,9 @@ def fixed_checks(d):
     check("header", run(log, "--columns", "t,user.id"), (0, "t,user.id\n10:01,7\n10:02,\n10:03,\n10:04,\n", ""))
     check("no header", run(log, "--columns", "t", "--limit", 1, "--no-header"), (0, "10:01\n", ""))
     check("late column", run("top", log, "ms", "--limit", 1), (0, "t,level,user.id,ms\n10:03,error,,120\n", ""))
-    check("late column in stats", run("stats", log)[1].splitlines()[-1], "ms,integer,2,2,007,120,63.5")
+    check("late column in stats", run("stats", log)[1].splitlines()[-1], "ms,integer,2,2,7,120,63.5")
     check("stats as JSON", json.loads(run("stats", log, "--format", "ndjson")[1].splitlines()[-1]),
-          {"column": "ms", "type": "integer", "count": 2, "empty": 2, "min": "007", "max": 120, "avg": 63.5})
+          {"column": "ms", "type": "integer", "count": 2, "empty": 2, "min": 7, "max": 120, "avg": 63.5})
     check("freq as JSON", run("freq", log, "level", "--format", "ndjson", "--limit", 1)[1], '{"level":"error","count":2}\n')
     check("group", run(log, "--group-by", "level", "--agg", "ms", "--no-header")[1].splitlines()[0], "error,1,120,120,120,120")
     check("unknown column", run("freq", log, "nope")[0], 2)
@@ -364,7 +364,12 @@ def shape_checks(d):
         ('{\n "a": [1,\n 2\n}\n', (), 3, "expected a comma or ] after a value"),
         (pretty + '{\n  "a" 1\n}\n', (), 11, "expected : after a key"),
         ('{\n "a": 1\n', (), 2, "an object without its closing }"),
-        ("[\n" + good + ",\n1]", ("stats",), 4, "expected an object or ]"),
+        ("[\n" + good + ",\n1]", ("stats",), 4, "expected an object after a comma"),
+        ("[\n" + good + good + "]", ("stats",), 3, "expected a comma or ] after an object"),
+        ("[" + good + "]\nx", ("stats",), 3, "text after the end of the list"),
+        (good + '{"a":1}{"a":2}\n', ("--columns", "a"), 2, "text after the end of the object"),
+        (good + '{"a":1,"b":oops}\n', ("--columns", "a"), 2, "a value that is not a string, a number, true, false or null"),
+        (filler + '{"a":1,"b":"\t"}\n', ("--where", "a = 1", "--count"), 20_001, "a tab or another control character in a string, without an escape"),
         ("[\n" + good, ("stats",), 3, "a list without its closing ]"),
         ("[" + filler.replace("}\n", "},\n") + '{"a"}\n]', ("stats",), 20_001, "expected : after a key"),
         ('{"x":\n1 "r":[]}', ("--at", "r"), 2, "expected a comma or } after a value"),
@@ -376,6 +381,41 @@ def shape_checks(d):
     schema.write_text('{"a": {}}')
     check("a mistake with --validate", both(d, filler + '{"a" 1}', "--validate", schema)[2],
           "scanio: validate failed: InvalidJson: line 20001: expected : after a key\n")
+
+
+def damaged_json_checks(d, r, n):
+    """A damaged record is an error for every question, whatever it asks for."""
+    first = {"a": 1, "b": "x", "c": {"d": [1, {"e": None}], "f": -0.5e3}, "g": True}
+
+    def value(depth=0):
+        kinds = [lambda: r.randint(-99, 99), lambda: r.random() * 1e9, lambda: r.choice([True, False, None, float("nan"), float("-inf")]),
+                 lambda: r.choice(["", 'x"y', "\u00e9\n", "\\", "some longer text here"])]
+        if depth < 3:
+            kinds += [lambda: [value(depth + 1) for _ in range(r.randint(0, 3))], lambda: {k: value(depth + 1) for k in r.sample("abcd", r.randint(0, 3))}]
+        return r.choice(kinds)()
+
+    def is_records(text, is_list):
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return False
+        return all(isinstance(x, dict) for x in value) if is_list else isinstance(value, dict)
+
+    for i in range(n):
+        record = first if r.random() < 0.6 else {k: value() for k in r.sample("abcgh", r.randint(0, 5))}
+        text = json.dumps(record, separators=r.choice([(",", ":"), (", ", ": "), (" ,\t", " : ")]))
+        for _ in range(r.choice([0, 1, 1, 1, 2])):
+            at = r.randrange(len(text))
+            c = r.choice('{}[]",:01.-+eEtnfNI \\u\t\x01')
+            text = r.choice([text[:at] + c + text[at + 1:], text[:at] + c + text[at:], text[:at] + text[at + 1:] or " "])
+        # Python accepts half of a surrogate pair.
+        if not text.strip() or "\\ud" in text.lower():
+            continue
+        in_list = f"[{json.dumps(first)},{text}]"
+        for whole, valid in [(json.dumps(first) + "\n" + text + "\n", is_records(text, False)), (in_list, is_records(in_list, True))]:
+            args = r.choice([("--columns", "a"), (), ("stats",), ("--where", "a != zz", "--count"), ("freq", "a")])
+            code, _, err = both(d, whole, *args)
+            check(f"damaged {whole!r} {args}", (code, "InvalidJson: line" in err), (0, False) if valid else (1, True))
 
 
 def live_check():
@@ -463,6 +503,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         fixed_checks(Path(directory))
         shape_checks(Path(directory))
+        damaged_json_checks(Path(directory), random.Random(seed), 150)
         live_check()
         terminal_check(Path(directory))
         files = random_checks(Path(directory), seed, seconds) + nested_checks(Path(directory), seed, seconds)

@@ -46,17 +46,53 @@ fn separates(data: &[u8]) -> bool {
     data.iter().all(|c| matches!(c, b',' | b' ' | b'\t' | b'\n' | b'\r'))
 }
 
-/// Where the next object of `data` or the end of the list is, if there is only
-/// white space before it, and in a list commas. Else the position of what is
-/// there.
-#[inline]
-pub(crate) fn next_start(data: &[u8], shape: Shape) -> std::result::Result<Option<usize>, usize> {
-    let is_list = shape == Shape::List;
-    let found = data.iter().position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r') && !(is_list && *c == b','));
-    match found {
-        Some(i) if data[i] == b'{' || (is_list && data[i] == b']') => Ok(Some(i)),
-        Some(i) => Err(i),
-        None => Ok(None),
+/// What stands between the records, over any number of chunks.
+#[derive(Clone, Copy)]
+pub(crate) struct Gap {
+    shape: Shape,
+    last: Last,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    Nothing,
+    Object,
+    Comma,
+}
+
+impl Gap {
+    pub(crate) fn new(shape: Shape, after_object: bool) -> Gap {
+        Gap { shape, last: if after_object { Last::Object } else { Last::Nothing } }
+    }
+
+    /// Where the next object of `data` or the end of the list is, if only white
+    /// space comes before it, and in a list one comma between two objects. Else the
+    /// position of what is wrong.
+    #[inline]
+    pub(crate) fn next(&mut self, data: &[u8]) -> std::result::Result<Option<usize>, usize> {
+        let is_list = self.shape == Shape::List;
+        for (i, c) in data.iter().enumerate() {
+            match c {
+                b' ' | b'\t' | b'\n' | b'\r' => {}
+                b',' if is_list && self.last == Last::Object => self.last = Last::Comma,
+                b'{' if !is_list || self.last != Last::Object => {
+                    self.last = Last::Object;
+                    return Ok(Some(i));
+                }
+                b']' if is_list && self.last != Last::Comma => return Ok(Some(i)),
+                _ => return Err(i),
+            }
+        }
+        Ok(None)
+    }
+
+    fn expected(&self) -> &'static str {
+        match self.last {
+            _ if self.shape != Shape::List => "expected an object",
+            Last::Nothing => "expected an object or ]",
+            Last::Object => "expected a comma or ] after an object",
+            Last::Comma => "expected an object after a comma",
+        }
     }
 }
 
@@ -127,6 +163,7 @@ pub(crate) struct ChunkReader {
     pos: usize,
     eof: bool,
     shape: Shape,
+    gap: Gap,
     /// The closing `]` of the list has been read.
     list_ended: bool,
     /// How many objects are open around the list.
@@ -244,6 +281,7 @@ impl ChunkReader {
             pos: 0,
             eof: false,
             shape: Shape::Lines,
+            gap: Gap::new(Shape::Lines, false),
             list_ended: false,
             outer: 0,
             joined: Vec::new(),
@@ -316,6 +354,7 @@ impl ChunkReader {
             self.pos += 1;
             self.shape = Shape::List;
         }
+        self.gap = Gap::new(self.shape, false);
         let start = self.base + self.pos as u64;
         let record = if self.shape == Shape::Lines && first == Some(b'{') { Some(self.first_object(limits)?) } else { None };
         Ok((self.shape, start, record))
@@ -335,6 +374,7 @@ impl ChunkReader {
         }
         push(&mut self.joined, b'\n')?;
         self.shape = Shape::Objects;
+        self.gap = Gap::new(self.shape, true);
         // A line that is cut off does not go on. Without this the next lines would
         // all be read in search of the end.
         while let Some(c) = self.peek()? {
@@ -510,6 +550,7 @@ impl ChunkReader {
     /// around it must end too, and nothing may follow. The records of a second
     /// object would be missing without anyone noticing.
     fn leave(&mut self) -> Result<()> {
+        let is_inside = self.outer > 0;
         while self.outer > 0 {
             while let Some(b'"') = self.after_value()? {
                 self.key(Some(b'"'))?;
@@ -524,15 +565,16 @@ impl ChunkReader {
         }
         match self.skip_space()? {
             None => Ok(()),
-            Some(b'{') => Err(Error::SeveralObjects),
-            Some(_) => Err(self.fail("text after the end of the object")),
+            Some(b'{') if is_inside => Err(Error::SeveralObjects),
+            Some(_) if is_inside => Err(self.fail("text after the end of the object")),
+            Some(_) => Err(self.fail("text after the end of the list")),
         }
     }
 
     /// [`ChunkReader::leave`] for a file whose list ends before `list_end`.
-    pub(crate) fn check_after_list(path: &Path, list_end: u64, at: &[u8]) -> Result<()> {
+    pub(crate) fn check_after_list(path: &Path, list_end: u64, at: Option<&[u8]>) -> Result<()> {
         let mut reader = Self::open(path, DEFAULT_CHUNK_SIZE)?;
-        reader.find_records(Some(at), &InputLimits::UNLIMITED)?;
+        reader.find_records(at, &InputLimits::UNLIMITED)?;
         let Input::File(file) = &mut reader.input else { return Ok(()) };
         file.seek(io::SeekFrom::Start(list_end))?;
         (reader.pos, reader.len, reader.eof) = (0, 0, false);
@@ -631,7 +673,6 @@ impl ChunkReader {
     /// input ends without one.
     pub(crate) fn next_object(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
         self.joined.clear();
-        // What follows the `]` of a file that is a list is not read.
         if self.list_ended {
             return Ok(None);
         }
@@ -643,18 +684,16 @@ impl ChunkReader {
         loop {
             let mut start = self.pos;
             if !scan.started() {
-                match next_start(self.pending(), self.shape) {
+                match self.gap.next(&self.chunk[self.pos..self.len]) {
                     Err(at) => {
                         self.pos += at;
-                        return Err(self.fail(if self.shape == Shape::List { "expected an object or ]" } else { "expected an object" }));
+                        return Err(self.fail(self.gap.expected()));
                     }
                     Ok(None) => self.pos = self.len,
                     Ok(Some(i)) if self.chunk[start + i] == b']' => {
                         self.pos = start + i + 1;
                         self.list_ended = true;
-                        if self.outer > 0 {
-                            self.leave()?;
-                        }
+                        self.leave()?;
                         return Ok(None);
                     }
                     Ok(Some(i)) => {
