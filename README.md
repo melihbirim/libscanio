@@ -100,6 +100,7 @@ scanio sample.csv --group-by cab_type --agg total_amount
 scanio stats app.ndjson                              # type, empty values, min, max, avg per column
 scanio freq app.ndjson level                         # how often each value occurs
 scanio top app.ndjson ms --where "level = error"     # the 10 rows with the largest ms
+scanio logs/*.ndjson --count --where "level = error"  # several files, as if they were one
 scanio stats tweets.json --at statuses                # the rows are in a list inside the JSON object
 tail -f app.ndjson | scanio - --where "level = error" --columns time,msg
 ```
@@ -124,7 +125,12 @@ JSON, qsv for its many CSV commands, DuckDB for SQL, joins and Parquet, and
 `scanio` for a quick question about a large file or a pipe.
 [Every number and command](docs/BENCHMARKS.md#in-the-terminal-jq-qsv-and-duckdb).
 
-Not a general query language: one file, flags, no joins, no multi-column
+Several files are read as one table, in the order given. CSV files must have the
+same columns, in any order: they are matched by name, and another set of columns
+is an error. JSON files may lack columns, like any record. Empty files are
+skipped. `--validate` takes one file, and so do the Python and Node.js functions.
+
+Not a general query language: one table, flags, no joins, no multi-column
 GROUP BY, no SQL. `--group-by`/`--agg` cover the single-column case; for
 anything past that (joins, multi-column GROUP BY, real SQL), see
 [csvql](https://github.com/melihbirim/csvql).

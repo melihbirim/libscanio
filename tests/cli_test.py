@@ -121,6 +121,30 @@ def as_json(r, names, rows, array):
     return "[" + ",\n".join(lines) + "]" if array else "".join(line + "\n" for line in lines)
 
 
+def split_files(r, directory, names, rows, kind):
+    """The same rows in several files. Not each file has its rows in the same way."""
+    cuts = sorted(r.randint(0, len(rows)) for _ in range(r.choice([1, 2, 5, 40])))
+    parts = [rows[a:b] for a, b in zip([0] + cuts, cuts + [len(rows)])]
+    paths = []
+    for i, part in enumerate(parts):
+        if kind == "csv":
+            order = list(range(len(names)))
+            if any(p.stat().st_size for p in paths):
+                r.shuffle(order)
+            text = to_csv([[row[at] for at in order] for row in [names] + part])
+            if not part and i + 1 < len(parts) and r.random() < 0.5:
+                text = ""  # the last file has the columns if no other one has
+        else:
+            # Only the very first record must have all columns.
+            text = as_json(r, names, part, r.random() < 0.5)
+            if not part:
+                text = r.choice(["", "[]", "\n \n"])
+        path = directory / f"part{i}.{'csv' if kind == 'csv' else r.choice(['json', 'ndjson', 'jsonl'])}"
+        path.write_bytes(text.removesuffix("\n" if r.random() < 0.5 else "").encode())
+        paths.append(path)
+    return paths
+
+
 def random_checks(directory, seed, seconds):
     r = random.Random(seed)
     end = time.time() + seconds
@@ -132,6 +156,7 @@ def random_checks(directory, seed, seconds):
         text = to_csv([names] + rows) if kind == "csv" else as_json(r, names, rows, kind == "json")
         path = directory / f"t.{kind}"
         path.write_bytes(text.encode())
+        several = split_files(r, directory, names, rows, kind)
         unnamed = directory / "t.log"
         unnamed.write_bytes(text.encode())
         column = r.choice(names)
@@ -164,6 +189,7 @@ def random_checks(directory, seed, seconds):
             outputs = {
                 "file": run(*command, path, *tail),
                 "pipe": run(*command, "-", *tail, stdin=text.encode()),
+                "several files": run(*command, *several, *tail),
                 "--from": run(*command, unnamed, *tail, "--from", "csv" if kind == "csv" else "ndjson"),
             }
             for source, (code, out, err) in outputs.items():
@@ -246,6 +272,10 @@ def nested_checks(directory, seed, seconds):
             text = "[" + ",".join(lines) + "]" if layout == "list" else "\n".join(lines)
         path = directory / "nested.json"
         path.write_bytes(text.encode())
+        cut = r.randint(1, len(records))
+        halves = [directory / "half1.ndjson", directory / "half2.json"]
+        halves[0].write_text("\n".join(map(json.dumps, records[:cut])))
+        halves[1].write_text(json.dumps(records[cut:]))
         kept = [x for x in records if x["n"] == 1]
         for tail, want in [(["--count"], len(records)), (["--where", "n = 1", "--count"], len(kept))]:
             got = {run(path, *at, *tail), run("-", *at, *tail, stdin=text.encode())}
@@ -254,7 +284,8 @@ def nested_checks(directory, seed, seconds):
         check(f"nested {seed} {files} {layout} rows", got, {(0, "n\n" + "".join(f"{x['n']}\n" for x in records), "")})
         for where, kept in [([], records), (["--where", "n = 1"], [x for x in records if x["n"] == 1])]:
             want = nested_model(records, kept)
-            for source, got in [("file", run("stats", path, *at, *where)), ("pipe", run("stats", "-", *at, *where, stdin=text.encode()))]:
+            for source, got in [("file", run("stats", path, *at, *where)), ("pipe", run("stats", "-", *at, *where, stdin=text.encode())),
+                                ("two files", run("stats", *halves, *where))]:
                 check(f"nested {seed} {files} {layout} {n} rows {source} {where}", (got[0], parse(got[1])), (0, want))
     return files
 
@@ -316,6 +347,63 @@ def fixed_checks(d):
     check("table note", err, "scanio: only the first 20 rows. For everything: --format csv\n")
     check("table with a limit", len(run(rows, "--format", "table", "--limit", 30)[1].splitlines()), 32)
     check("table that fits", run(rows, "--format", "table", "--where", "n < 20")[2], "")
+
+
+def several_checks(d):
+    def write(name, text):
+        (d / name).write_text(text)
+        return d / name
+
+    a, b = write("a.csv", "x,y\n1,p\n5,q\n"), write("b.csv", "y,x\nr,7\ns\n")
+    check("columns by name", run(a, b), (0, "x,y\n1,p\n5,q\n7,r\n,s\n", ""))
+    check("the order of the files", run(b, a, "--columns", "y"), (0, "y\nr\ns\np\nq\n", ""))
+    check("a file twice", run(a, a, "--count"), (0, "4\n", ""))
+    check("a limit over files", run(a, b, "--limit", 3), (0, "x,y\n1,p\n5,q\n7,r\n", ""))
+    check("top of files", run("top", a, b, "x", "--limit", 2), (0, "x,y\n7,r\n5,q\n", ""))
+    check("groups of files", run(a, a, "--group-by", "y", "--agg", "x", "--no-header")[1], "p,2,2,1,1,1\nq,2,10,5,5,5\n")
+    check("a forgotten column", run("freq", a, b)[::2], (2, f"scanio: unknown column: {b}\n"))
+
+    other = write("other.csv", "x,z\n1,2\n")
+    for args in [[a, b, other, a], [a, other], ["stats", a, b, other], [a, b, other, "--count"]]:
+        differs = f"scanio: cannot open {other}: ColumnsDiffer: it does not have the same columns as the files before it\n"
+        check(f"other columns {args}", run(*args), (1, "", differs))
+    check("a missing file", run(a, d / "gone.csv", "--count"), (1, "", f"scanio: cannot open {d / 'gone.csv'}: FileNotFound\n"))
+    broken = write("broken.csv", 'x,y\n1,2\n1,"p\n')
+    check("a broken file", run("stats", a, broken), (1, "", f"scanio: scan failed: {broken}: UnterminatedQuote\n"))
+    empty = write("empty.csv", "")
+    check("empty files", run(empty, a, empty, "--count"), (0, "2\n", ""))
+    check("only empty files", run(empty, empty), (1, "", f"scanio: cannot open {empty}: EmptyFile\n"))
+
+    j, k = write("j.ndjson", '{"t":1}\n{"t":2}\n'), write("k.json", '[{"t":3,"late":5}]')
+    check("a column of a later file", run(j, k, "--columns", "t,late"), (0, "t,late\n1,\n2,\n3,5\n", ""))
+    check("statistics of a later file", run("stats", j, k)[1].splitlines()[-1], "late,integer,1,2,5,5,5")
+    check("a column of no file", run(j, k, "--count", "--where", "no = 1")[::2], (2, "scanio: scan failed: UnknownColumn: 'no'\n"))
+    check("no records first", run(write("none.json", "[]"), j), (0, "t\n1\n2\n", ""))
+    bad = write("bad.ndjson", '{"t":1}\n{"t":}\n')
+    for args in [["--count", "--where", "t = 1"], ["--group-by", "t", "--agg", "t"], []]:
+        code, _, err = run(j, k, bad, *args)
+        check(f"broken JSON {args}", (code, f" failed: {bad}: InvalidJson: line 2: " in err), (1, True))
+    code, _, err = run(a, j)
+    check("CSV and JSON", (code, err), (2, f"scanio: one of {a} and {j} is CSV and the other JSON. If not, use --from\n"))
+    lists = [write(f"list{i}.json", '{"n":1,"items":[{"v":%d}]}' % i) for i in range(3)]
+    check("--at in every file", run(*lists, "--at", "items"), (0, "v\n0\n1\n2\n", ""))
+    check("--at in every file, counted", run(*lists, "--at", "items", "--count"), (0, "3\n", ""))
+    check("--at not in every file", run(lists[0], k, "--at", "items", "--count")[0], 2)
+    schema = write("s.json", '{"x": {"type": "integer"}}')
+    check("validate one file", run(a, b, "--validate", schema)[2].splitlines()[0], "scanio: ValidateOneFile")
+    check("a pipe and a file", run("-", a, stdin=b"x,y\n")[2].splitlines()[0], "scanio: PipeWithFiles")
+
+    if os.name != "nt":
+        import resource
+        many = [write(f"m{i}.csv", "id,y\n" + f"{i},1\n" * 2000) for i in range(200)]
+        few = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+        for args, want in [
+            ([*many, "--count", "--where", "y = 1"], "400000\n"),
+            (["freq", *many, "id", "--limit", 3], "id,count\n0,2000\n1,2000\n2,2000\n"),
+            ([*many, "--where", "id = 199", "--columns", "y", "--limit", 1], "y\n1\n"),
+        ]:
+            p = subprocess.run([SCANIO, *map(str, args)], capture_output=True, text=True, preexec_fn=few)
+            check("more files than can be open at once", (p.returncode, p.stdout, p.stderr), (0, want, ""))
 
 
 def both(d, text, *args):
@@ -503,6 +591,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         fixed_checks(Path(directory))
         shape_checks(Path(directory))
+        several_checks(Path(directory))
         damaged_json_checks(Path(directory), random.Random(seed), 150)
         live_check()
         terminal_check(Path(directory))

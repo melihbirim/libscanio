@@ -2,9 +2,10 @@
 
 use std::cmp::Ordering;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::files::Files;
 use crate::limits::InputLimits;
 use crate::json::JsonHeader;
 use crate::memory::reserve;
@@ -143,6 +144,11 @@ pub struct QueryOptions {
     /// For JSON: the list whose elements are the records, such as `data.items`, if
     /// it is inside an object. Then the input must be that one object.
     pub at: Option<Vec<u8>>,
+    /// Files whose rows follow those of the first one, as if all were one file.
+    /// The first file with a record says which columns there are. CSV files must
+    /// have the same columns, in any order, or it is a `ColumnsDiffer` error. JSON
+    /// files may lack columns, like any record. Empty files are left out.
+    pub more_files: Vec<PathBuf>,
 }
 
 enum Source {
@@ -183,7 +189,20 @@ pub struct Query {
 impl Query {
     pub fn open(path: impl AsRef<Path>, options: QueryOptions) -> Result<Query> {
         let path = path.as_ref();
-        let source = match options.format.unwrap_or_else(|| Format::of(path)) {
+        if options.more_files.is_empty() {
+            return Self::open_one(path, options.format.unwrap_or_else(|| Format::of(path)), options);
+        }
+        let Files { mut first, rest, .. } = Files::open(path, &options)?;
+        match &mut first.source {
+            Source::Csv(s) => s.set_rest(rest),
+            Source::Ndjson(s) => s.set_rest(rest),
+        }
+        Ok(first)
+    }
+
+    /// Without [`QueryOptions::more_files`].
+    pub(crate) fn open_one(path: &Path, format: Format, options: QueryOptions) -> Result<Query> {
+        let source = match format {
             Format::Csv if options.at.is_some() => return Err(Error::UnknownList),
             Format::Csv if !options.extra_columns.is_empty() => return Err(Error::UnknownColumn),
             Format::Csv => Source::Csv(Box::new(Scanner::open(path, options.csv())?)),

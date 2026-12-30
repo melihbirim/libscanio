@@ -1,9 +1,11 @@
 //! Streaming scanner for newline-delimited JSON, for a list of objects and for
 //! objects that go over several lines.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::files::NextFile;
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::memory::copy;
@@ -50,6 +52,10 @@ pub struct NdjsonScanner {
     record: Option<Record>,
     fields: JsonFields,
     failed: Option<Error>,
+    /// Files whose records follow.
+    rest: VecDeque<NextFile>,
+    chunk_size: usize,
+    at: Option<Vec<u8>>,
 }
 
 impl NdjsonScanner {
@@ -103,7 +109,24 @@ impl NdjsonScanner {
             record: None,
             fields: JsonFields::default(),
             failed: None,
+            rest: VecDeque::new(),
+            chunk_size: options.chunk_size,
+            at: options.at,
         })
+    }
+
+    pub(crate) fn set_rest(&mut self, rest: Vec<NextFile>) {
+        self.rest = rest.into();
+    }
+
+    /// Goes on with the next file, and with its first record if that has been
+    /// read. `false` if there is none.
+    #[cold]
+    fn next_file(&mut self) -> Result<bool> {
+        let Some(next) = self.rest.pop_front() else { return Ok(false) };
+        self.reader = ChunkReader::open(&next.path, self.chunk_size)?;
+        (self.shape, self.start, self.record) = self.reader.find_records(self.at.as_deref(), &self.limits)?;
+        Ok(true)
     }
 
     /// Adds columns like [`NdjsonOptions::extra_columns`]. Only before the first
@@ -155,6 +178,11 @@ impl NdjsonScanner {
     fn try_advance(&mut self) -> Result<bool> {
         if self.first_used {
             self.record = next_record(&mut self.reader, self.shape, &self.limits)?;
+            while self.record.is_none() && self.next_file()? {
+                if self.record.is_none() {
+                    self.record = next_record(&mut self.reader, self.shape, &self.limits)?;
+                }
+            }
             if self.record.is_none() {
                 // Without records nothing says which columns exist.
                 if self.want > self.header.first && !self.header.no_records && !self.fields.seen_all(&self.header) {
@@ -223,13 +251,19 @@ impl NdjsonScanner {
             self.first_used = true;
             n += 1;
         }
-        if self.shape == Shape::Lines {
-            return Ok(n + self.reader.count_lines(Blank::Skip)?);
+        loop {
+            if self.shape == Shape::Lines {
+                n += self.reader.count_lines(Blank::Skip)?;
+            } else {
+                while self.reader.next_object(&self.limits)?.is_some() {
+                    n += 1;
+                }
+            }
+            if !self.next_file()? {
+                return Ok(n);
+            }
+            n += usize::from(self.record.is_some());
         }
-        while self.reader.next_object(&self.limits)?.is_some() {
-            n += 1;
-        }
-        Ok(n)
     }
 }
 

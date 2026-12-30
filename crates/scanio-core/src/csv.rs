@@ -19,6 +19,7 @@ pub(crate) struct Fields {
     unescaped: Vec<u8>,
     /// Where [`Fields::split`] stopped, if there is more.
     rest: Option<usize>,
+    ordered: Vec<Span>,
 }
 
 impl Fields {
@@ -53,6 +54,20 @@ impl Fields {
                 Ok(true)
             })?;
         }
+        Ok(())
+    }
+
+    /// Puts the field at `order[i]` at `i`, after a split without `stop`. A field
+    /// that a short row lacks is empty if others come after it. Fields without a
+    /// column stay behind the others.
+    pub(crate) fn reorder(&mut self, order: &[usize]) -> Result<()> {
+        let n = self.spans.len();
+        let filled = order.iter().rposition(|&i| i < n).map_or(0, |i| i + 1);
+        self.ordered.clear();
+        reserve(&mut self.ordered, order.len().max(n))?;
+        self.ordered.extend(order[..filled].iter().map(|&i| self.spans.get(i).copied().unwrap_or(Span::EMPTY)));
+        self.ordered.extend(self.spans.iter().skip(order.len()));
+        std::mem::swap(&mut self.spans, &mut self.ordered);
         Ok(())
     }
 

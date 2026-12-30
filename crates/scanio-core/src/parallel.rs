@@ -8,8 +8,9 @@
 
 use std::cell::Cell;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 use memchr::memchr;
@@ -18,6 +19,7 @@ use crate::aggregate::{Aggregate, Groups};
 use crate::csv::Fields;
 use crate::counts::{Counts, Frequencies};
 use crate::error::{Error, Result};
+use crate::files::Files;
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::memory::{append, push, reserve, with_room, zeroed};
@@ -49,7 +51,9 @@ struct Range {
 
 /// An open file read at explicit positions, so threads can share it.
 struct SharedFile {
-    file: File,
+    path: PathBuf,
+    /// Not kept open if there are several files: a process can only have so many.
+    file: Option<Arc<File>>,
     /// After a byte order mark.
     start: u64,
     size: u64,
@@ -62,26 +66,38 @@ struct SharedFile {
 }
 
 impl SharedFile {
-    fn open(path: &Path) -> Result<SharedFile> {
+    fn open(path: &Path, keep_open: bool) -> Result<SharedFile> {
         let (file, size) = open_file(path)?;
-        let mut shared = SharedFile { file, start: 0, size, shape: Shape::Lines, records: 0, list_end: AtomicU64::new(0) };
         let mut head = [0; BOM.len()];
-        if shared.read_at(&mut head, 0)? == BOM.len() && head == BOM {
-            shared.start = BOM.len() as u64;
-        }
-        Ok(shared)
+        let has_bom = Self::read_at(&file, &mut head, 0)? == BOM.len() && head == BOM;
+        Ok(SharedFile {
+            path: path.to_owned(),
+            file: keep_open.then(|| Arc::new(file)),
+            start: if has_bom { BOM.len() as u64 } else { 0 },
+            size,
+            shape: Shape::Lines,
+            records: 0,
+            list_end: AtomicU64::new(0),
+        })
     }
 
-    fn read_at(&self, buf: &mut [u8], pos: u64) -> Result<usize> {
+    fn file(&self) -> Result<Arc<File>> {
+        match &self.file {
+            Some(file) => Ok(file.clone()),
+            None => Ok(Arc::new(File::open(&self.path)?)),
+        }
+    }
+
+    fn read_at(file: &File, buf: &mut [u8], pos: u64) -> Result<usize> {
         loop {
             #[cfg(unix)]
-            let read = std::os::unix::fs::FileExt::read_at(&self.file, buf, pos);
+            let read = std::os::unix::fs::FileExt::read_at(file, buf, pos);
             #[cfg(windows)]
-            let read = std::os::windows::fs::FileExt::seek_read(&self.file, buf, pos);
+            let read = std::os::windows::fs::FileExt::seek_read(file, buf, pos);
             // WebAssembly in a browser: one thread, so nothing else moves the position.
             #[cfg(target_os = "wasi")]
-            let read = std::io::Seek::seek(&mut &self.file, std::io::SeekFrom::Start(pos))
-                .and_then(|_| std::io::Read::read(&mut &self.file, buf));
+            let read = std::io::Seek::seek(&mut &*file, std::io::SeekFrom::Start(pos))
+                .and_then(|_| std::io::Read::read(&mut &*file, buf));
             match read {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -94,9 +110,10 @@ impl SharedFile {
     fn for_each_chunk(&self, range: Range, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut buf = zeroed(WORKER_CHUNK.min((range.end - range.start) as usize))?;
         let mut pos = range.start;
+        let file = self.file()?;
         while pos < range.end {
             let want = (range.end - pos).min(buf.len() as u64) as usize;
-            let n = self.read_at(&mut buf[..want], pos)?;
+            let n = Self::read_at(&file, &mut buf[..want], pos)?;
             if n == 0 {
                 break;
             }
@@ -215,9 +232,10 @@ impl SharedFile {
     fn after_next_newline(&self, pos: u64) -> Result<u64> {
         let mut found = None;
         let mut at = pos;
+        let file = self.file()?;
         let mut buf = zeroed(64 * 1024)?;
         while found.is_none() && at < self.size {
-            let n = self.read_at(&mut buf, at)?;
+            let n = Self::read_at(&file, &mut buf, at)?;
             if n == 0 {
                 break;
             }
@@ -261,11 +279,11 @@ impl SharedFile {
 
     /// Behind a list only the rest of the object around it may follow, if there is
     /// one.
-    fn check_after_list(&self, path: &Path, at: Option<&[u8]>) -> Result<()> {
+    fn check_after_list(&self, at: Option<&[u8]>) -> Result<()> {
         if self.shape != Shape::List {
             return Ok(());
         }
-        ChunkReader::check_after_list(path, self.list_end.load(Ordering::Relaxed), at)
+        ChunkReader::check_after_list(&self.path, self.list_end.load(Ordering::Relaxed), at)
     }
 }
 
@@ -277,20 +295,33 @@ fn thread_count(requested: usize, bytes: u64) -> usize {
     requested.min(usize::try_from(useful).unwrap_or(usize::MAX)).max(1)
 }
 
-/// Runs `work` on every range and returns the results in range order.
-fn run<T: Send>(ranges: Vec<Range>, work: impl Fn(Range) -> Result<T> + Sync) -> Result<Vec<Result<T>>> {
-    if let [range] = ranges[..] {
-        return Ok(vec![work(range)]);
+/// Runs `work` on every range, on at most `threads` threads, and returns the
+/// results in the order of the ranges.
+fn run<R: Copy + Sync, T: Send>(ranges: &[R], threads: usize, work: impl Fn(R) -> Result<T> + Sync) -> Result<Vec<Result<T>>> {
+    let threads = threads.min(ranges.len());
+    if threads <= 1 {
+        return Ok(ranges.iter().map(|&range| work(range)).collect());
     }
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut done = Vec::new();
+        while let Some((i, &range)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, ranges.get(i)?))) {
+            done.push((i, work(range)));
+        }
+        done
+    };
     thread::scope(|scope| {
-        let work = &work;
-        let mut handles = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let handle = thread::Builder::new().spawn_scoped(scope, move || work(range));
-            handles.push(handle.map_err(|_| Error::SystemResources)?);
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            handles.push(thread::Builder::new().spawn_scoped(scope, worker).map_err(|_| Error::SystemResources)?);
             THREADS_STARTED.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(handles.into_iter().map(|h| h.join().unwrap_or(Err(Error::Unexpected))).collect())
+        let mut done = Vec::with_capacity(ranges.len());
+        for handle in handles {
+            done.extend(handle.join().map_err(|_| Error::Unexpected)?);
+        }
+        done.sort_unstable_by_key(|&(i, _)| i);
+        Ok(done.into_iter().map(|(_, result)| result).collect())
     })
 }
 
@@ -314,7 +345,17 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
 
 fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<usize> {
     let format = options.format.unwrap_or_else(|| Format::of(path));
-    let mut file = SharedFile::open(path)?;
+    if !options.more_files.is_empty() {
+        let one = QueryOptions { format: Some(format), at: options.at.clone(), ..Default::default() };
+        let table = Table::open(path, options)?;
+        // Without a line in it a file has no rows here.
+        let count = |part: &Part| match count_rows_as(&part.file.path, &one, threads) {
+            Err(Error::EmptyFile) => Ok(0),
+            n => n,
+        };
+        return table.parts.iter().map(count).sum();
+    }
+    let mut file = SharedFile::open(path, true)?;
     if format == Format::Ndjson {
         let mut reader = ChunkReader::open(path, DEFAULT_CHUNK_SIZE)?;
         let (shape, start, _) = reader.find_records(options.at.as_deref(), &InputLimits::UNLIMITED)?;
@@ -322,7 +363,7 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
         if shape != Shape::Lines {
             let mut n = 0;
             file.for_each_object_end(start, |_| n += 1)?;
-            file.check_after_list(path, options.at.as_deref())?;
+            file.check_after_list(options.at.as_deref())?;
             return Ok(n);
         }
     } else if options.at.is_some() {
@@ -332,8 +373,9 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
     if format == Format::Csv && Query::open(path, QueryOptions { format: Some(format), ..Default::default() }).err() == Some(Error::UnsupportedLineEnding) {
         return Err(Error::UnsupportedLineEnding);
     }
-    let ranges = file.split_lines(file.start, thread_count(threads, file.size))?;
-    let lines = sum(run(ranges, |range| {
+    let threads = thread_count(threads, file.size);
+    let ranges = file.split_lines(file.start, threads)?;
+    let lines = sum(run(&ranges, threads, |range| {
         let mut lines = LineCount::new(if format == Format::Csv { Blank::Count } else { Blank::Skip });
         file.for_each_chunk(range, |chunk| {
             lines.add(chunk);
@@ -348,23 +390,31 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
     }
 }
 
-/// The rows of a file, for several threads.
+/// The rows of a file, or of several, for several threads.
 struct Table<'a> {
-    file: SharedFile,
-    path: &'a Path,
+    /// In the order of the rows.
+    parts: Vec<Part>,
     options: &'a QueryOptions,
     header: Vec<Vec<u8>>,
-    layout: Layout,
+    /// `None` for CSV.
+    json: Option<JsonHeader>,
     /// Which extra columns any thread has seen.
     seen: Vec<AtomicBool>,
 }
 
-enum Layout {
-    /// Rows start after the header line, at this position.
-    Csv(u64),
-    JsonLines(JsonHeader),
-    /// Objects start at or after this position.
-    JsonObjects(JsonHeader, u64),
+struct Part {
+    file: SharedFile,
+    /// Where the rows start.
+    start: u64,
+    /// See [`crate::files::NextFile::order`].
+    order: Option<Vec<usize>>,
+}
+
+/// A range of one of the parts.
+#[derive(Clone, Copy)]
+struct Piece {
+    part: usize,
+    range: Range,
 }
 
 /// Which columns of a row are looked at.
@@ -379,61 +429,107 @@ enum Need {
     AllAfter(usize),
 }
 
+impl Part {
+    /// `records`: for JSON, how the records follow each other and where they
+    /// start.
+    fn new(mut file: SharedFile, records: Option<(Shape, u64)>, order: Option<Vec<usize>>) -> Result<Part> {
+        let start = match records {
+            None => file.after_next_newline(0)?,
+            Some((Shape::Lines, _)) => file.start,
+            Some((shape, start)) => {
+                (file.shape, file.records) = (shape, start);
+                start
+            }
+        };
+        Ok(Part { file, start, order })
+    }
+
+    fn split(&self, n: usize) -> Result<Vec<Range>> {
+        match self.file.shape {
+            Shape::Lines => self.file.split_lines(self.start, n),
+            _ => self.file.split_objects(self.start, n),
+        }
+    }
+}
+
 impl<'a> Table<'a> {
     fn open(path: &'a Path, options: &'a QueryOptions) -> Result<Table<'a>> {
-        let mut file = SharedFile::open(path)?;
-        let q = Query::open(path, QueryOptions {
+        let several = !options.more_files.is_empty();
+        let all = QueryOptions {
             format: options.format,
             delimiter: options.delimiter,
             extra_columns: options.extra_columns.clone(),
             at: options.at.clone(),
+            more_files: options.more_files.clone(),
             ..Default::default()
-        })?;
-        let header = q.header().to_vec();
-        let layout = match q.into_json_parts() {
-            None => Layout::Csv(file.after_next_newline(0)?),
-            Some((h, Shape::Lines, _)) => Layout::JsonLines(h),
-            Some((h, shape, start)) => {
-                (file.shape, file.records) = (shape, start);
-                Layout::JsonObjects(h, start)
-            }
         };
+        // Before the query: of a file that cannot be read this error comes first.
+        let file = if several { None } else { Some(SharedFile::open(path, true)?) };
+        let Files { first, path, rest } = Files::open(path, &all)?;
+        let file = match file {
+            Some(file) => file,
+            None => SharedFile::open(path, false)?,
+        };
+        let header = first.header().to_vec();
+        let (json, records) = match first.into_json_parts() {
+            None => (None, None),
+            Some((header, shape, start)) => (Some(header), Some((shape, start))),
+        };
+        let mut parts = vec![Part::new(file, records, None)?];
+        for next in rest {
+            let records = match &json {
+                None => None,
+                Some(_) => {
+                    let mut reader = ChunkReader::open(&next.path, DEFAULT_CHUNK_SIZE)?;
+                    let (shape, start, _) = reader.find_records(options.at.as_deref(), &InputLimits::UNLIMITED)?;
+                    Some((shape, start))
+                }
+            };
+            parts.push(Part::new(SharedFile::open(&next.path, false)?, records, next.order)?);
+        }
         // Without records nothing says which columns exist.
-        let no_records = matches!(&layout, Layout::JsonObjects(h, _) if h.no_records);
+        let no_records = json.as_ref().is_some_and(|h| h.no_records);
         let seen = options.extra_columns.iter().map(|_| AtomicBool::new(no_records)).collect();
-        Ok(Table { file, path, options, header, layout, seen })
+        Ok(Table { parts, options, header, json, seen })
+    }
+
+    fn bytes_of(&self, part: &Part) -> u64 {
+        part.file.size - if self.json.is_none() { part.start } else { 0 }
     }
 
     fn bytes(&self) -> u64 {
-        self.file.size - if let Layout::Csv(start) = self.layout { start } else { 0 }
+        self.parts.iter().map(|part| self.bytes_of(part)).sum()
     }
 
-    /// Cuts the rows into at most `n` ranges.
-    fn ranges(&self, n: usize) -> Result<Vec<Range>> {
-        match self.layout {
-            Layout::Csv(start) => self.file.split_lines(start, n),
-            Layout::JsonLines(_) => self.file.split_lines(self.file.start, n),
-            Layout::JsonObjects(_, start) => self.file.split_objects(start, n),
+    /// Cuts the rows into about `n` pieces, at least one for each file.
+    fn pieces(&self, n: usize) -> Result<Vec<Piece>> {
+        let bytes = u128::from(self.bytes().max(1));
+        let mut pieces = Vec::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            // Not more than `n`, because a part is not larger than all of them.
+            let share = (n as u128 * u128::from(self.bytes_of(part))).div_ceil(bytes) as usize;
+            pieces.extend(part.split(share.max(1))?.into_iter().map(|range| Piece { part: i, range }));
         }
+        Ok(pieces)
     }
 
-    /// Calls `take` for the rows of `range` that match the predicates and that
+    /// Calls `take` for the rows of `piece` that match the predicates and that
     /// `wants` accepts.
     fn read<T>(
         &self,
-        range: Range,
+        piece: Piece,
         need: Need,
         out: T,
         wants: impl Fn(&T, Row<'_>) -> bool,
         take: impl Fn(&mut T, Row<'_>) -> Result<()>,
     ) -> Result<T> {
-        self.read_records(range, need, out, wants, |out, row, _| take(out, row))
+        self.read_records(piece, need, out, wants, |out, row, _| take(out, row))
     }
 
     /// Like `read`. `take` also gets [`JsonFields::is_usual`].
     fn read_records<T>(
         &self,
-        range: Range,
+        piece: Piece,
         need: Need,
         mut out: T,
         wants: impl Fn(&T, Row<'_>) -> bool,
@@ -441,27 +537,29 @@ impl<'a> Table<'a> {
     ) -> Result<T> {
         let QueryOptions { predicates, negate, .. } = self.options;
         let accepts = |out: &T, row: Row<'_>| matches(row, predicates, *negate) && wants(out, row);
-        let header = match &self.layout {
-            Layout::Csv(_) => {
-                let delimiter = self.options.delimiter();
-                let stop = match need {
-                    Need::UpTo(column) => column,
-                    Need::Checked(column) | Need::AllAfter(column) => Some(column),
-                };
-                let mut fields = Fields::default();
-                self.file.for_each_line(range, |line| {
-                    fields.split(line, delimiter, &InputLimits::UNLIMITED, stop)?;
-                    if accepts(&out, fields.row(line)) {
-                        if let Need::AllAfter(_) = need {
-                            fields.split_rest(line, delimiter)?;
-                        }
-                        take(&mut out, fields.row(line), false)?;
+        let Part { file, order, .. } = &self.parts[piece.part];
+        let Some(header) = &self.json else {
+            let delimiter = self.options.delimiter();
+            let stop = match need {
+                _ if order.is_some() => None,
+                Need::UpTo(column) => column,
+                Need::Checked(column) | Need::AllAfter(column) => Some(column),
+            };
+            let mut fields = Fields::default();
+            file.for_each_line(piece.range, |line| {
+                fields.split(line, delimiter, &InputLimits::UNLIMITED, stop)?;
+                if let Some(order) = order {
+                    fields.reorder(order)?;
+                }
+                if accepts(&out, fields.row(line)) {
+                    if let Need::AllAfter(_) = need {
+                        fields.split_rest(line, delimiter)?;
                     }
-                    Ok(())
-                })?;
-                return Ok(out);
-            }
-            Layout::JsonLines(header) | Layout::JsonObjects(header, _) => header,
+                    take(&mut out, fields.row(line), false)?;
+                }
+                Ok(())
+            })?;
+            return Ok(out);
         };
         let all = header.names.len();
         let want = if let Need::UpTo(Some(column)) = need { all.min(column.saturating_add(1)) } else { all };
@@ -470,10 +568,10 @@ impl<'a> Table<'a> {
             fields.read(record, header, want)?;
             if accepts(&out, fields.row(record)) { take(&mut out, fields.row(record), fields.is_usual()) } else { Ok(()) }
         };
-        if let Layout::JsonObjects(..) = self.layout {
-            self.file.for_each_object(range, each)?;
+        if file.shape != Shape::Lines {
+            file.for_each_object(piece.range, each)?;
         } else {
-            self.file.for_each_line(range, |line| if is_blank(line) { Ok(()) } else { each(line) })?;
+            file.for_each_line(piece.range, |line| if is_blank(line) { Ok(()) } else { each(line) })?;
         }
         for (all, &one) in self.seen.iter().zip(fields.seen()) {
             all.fetch_or(one, Ordering::Relaxed);
@@ -490,15 +588,25 @@ impl<'a> Table<'a> {
         threads: usize,
         block: u64,
         mut state: S,
-        read: impl Fn(&S, Range) -> Result<T> + Sync,
+        read: impl Fn(&S, Piece) -> Result<T> + Sync,
         mut merge: impl FnMut(&mut S, T) -> Result<bool>,
     ) -> Result<S> {
         let bytes = self.bytes();
         let threads = thread_count(threads, bytes);
         // Smaller blocks for a small file, so that every thread has one.
         let n = usize::try_from(bytes.div_ceil(block)).unwrap_or(usize::MAX).max(threads);
-        for ranges in self.ranges(n)?.chunks(threads) {
-            for part in run(ranges.to_vec(), |range| read(&state, range))? {
+        let pieces = self.pieces(n)?;
+        let mut pieces = &pieces[..];
+        while !pieces.is_empty() {
+            // One for each thread, or more of them if they are from small files.
+            let mut bytes = 0;
+            let fits = |(i, piece): &(usize, &Piece)| {
+                bytes += piece.range.end - piece.range.start;
+                *i < threads || bytes <= block.saturating_mul(threads as u64)
+            };
+            let now;
+            (now, pieces) = pieces.split_at(pieces.iter().enumerate().take_while(fits).count());
+            for part in run(now, threads, |piece| read(&state, piece))? {
                 if !merge(&mut state, part?)? {
                     return Ok(state);
                 }
@@ -510,15 +618,17 @@ impl<'a> Table<'a> {
 
     /// After the last row: an extra column that no row had does not exist.
     fn finish(&self) -> Result<()> {
-        self.file.check_after_list(self.path, self.options.at.as_deref())?;
+        for part in &self.parts {
+            part.file.check_after_list(self.options.at.as_deref())?;
+        }
         if self.seen.iter().all(|s| s.load(Ordering::Relaxed)) { Ok(()) } else { Err(Error::UnknownColumn) }
     }
 
     /// How many fields of a row are not extra columns.
     fn visible(&self) -> usize {
-        match self.layout {
-            Layout::Csv(_) => usize::MAX,
-            _ => self.header.len() - self.options.extra_columns.len(),
+        match self.json {
+            None => usize::MAX,
+            Some(_) => self.header.len() - self.options.extra_columns.len(),
         }
     }
 
@@ -536,18 +646,18 @@ pub fn count_rows_where(path: impl AsRef<Path>, options: &QueryOptions, threads:
     }
     let table = Table::open(path, options)?;
     // In JSON every line is checked as a whole.
-    let need = match table.layout {
-        Layout::Csv(_) => Need::UpTo(crate::last_column(&options.predicates, [])),
-        _ => Need::UpTo(None),
+    let need = match table.json {
+        None => Need::UpTo(crate::last_column(&options.predicates, [])),
+        Some(_) => Need::UpTo(None),
     };
-    let ranges = table.ranges(thread_count(threads, table.bytes()))?;
-    let count = |range| {
-        table.read(range, need, 0, |_, _| true, |n, _| {
+    let threads = thread_count(threads, table.bytes());
+    let count = |piece| {
+        table.read(piece, need, 0, |_, _| true, |n, _| {
             *n += 1;
             Ok(())
         })
     };
-    let total = sum(run(ranges, count)?)?;
+    let total = sum(run(&table.pieces(threads)?, threads, count)?)?;
     table.finish()?;
     Ok(total)
 }
@@ -628,9 +738,9 @@ pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usi
         (None, [_, ..]) => Need::AllAfter(table.last_column([])),
         _ => Need::UpTo(options.stop_after_column),
     };
-    let ranges = table.ranges(thread_count(threads, table.bytes()))?;
-    let parts = run(ranges, |range| {
-        table.read(range, need, Columns::new(n_columns), |_, _| true, |out, row| match &options.columns {
+    let threads = thread_count(threads, table.bytes());
+    let parts = run(&table.pieces(threads)?, threads, |piece| {
+        table.read(piece, need, Columns::new(n_columns), |_, _| true, |out, row| match &options.columns {
             Some(columns) => out.push_fields(columns.iter().map(|&c| row.get(c).unwrap_or_default())),
             None => out.push(row.head(table.visible())),
         })
@@ -657,17 +767,18 @@ pub(crate) fn check(
     if thread_count(threads, table.bytes()) == 1 {
         return Ok(false);
     }
-    if let Layout::JsonObjects(_, start) = table.layout {
+    let Part { file, start, .. } = &table.parts[0];
+    if file.shape != Shape::Lines {
         // Finding the ranges reads the whole file. That is a waste if an early
         // row ends the search, and hides which error comes first.
-        if options.stop_at_invalid || table.file.for_each_object_end(start, |_| ()).is_err() {
+        if options.stop_at_invalid || file.for_each_object_end(*start, |_| ()).is_err() {
             return Ok(false);
         }
     }
-    let read = |_: &(), range| {
+    let read = |_: &(), piece| {
         let stopped = Cell::new(false);
         let part = (Checked::default(), Vec::new());
-        let read = table.read(range, Need::UpTo(None), part, |_, _| true, |(checked, errors), row| {
+        let read = table.read(piece, Need::UpTo(None), part, |_, _| true, |(checked, errors), row| {
             checker.add(checked, errors, row, options)?;
             if options.stop_at_invalid && checked.rows_invalid > 0 {
                 stopped.set(true);
@@ -715,9 +826,9 @@ pub fn group_by(
 fn group_blocks(table: &Table<'_>, group_column: usize, agg_column: usize, threads: usize, block: u64) -> Result<Groups> {
     let need = Need::Checked(table.last_column([group_column, agg_column]));
     // One block: its groups, and for each number the group and the value.
-    type Part = (Groups, Vec<(u32, f64)>);
-    let read = |_: &Groups, range| {
-        table.read(range, need, Part::default(), |_, _| true, |(groups, values), row| {
+    type Block = (Groups, Vec<(u32, f64)>);
+    let read = |_: &Groups, piece| {
+        table.read(piece, need, Block::default(), |_, _| true, |(groups, values), row| {
             let Some(key) = row.get(group_column) else { return Ok(()) };
             let group = groups.position(key)?;
             if let Some(v) = row.get(agg_column).and_then(parse_numeric) {
@@ -745,8 +856,8 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
     }
     let table = Table::open(path.as_ref(), options)?;
     let need = Need::UpTo(options.stop_after_column);
-    let read = |_: &Aggregate, range| {
-        table.read(range, need, Vec::new(), |_, _| true, |values, row| {
+    let read = |_: &Aggregate, piece| {
+        table.read(piece, need, Vec::new(), |_, _| true, |values, row| {
             match row.get(column).and_then(parse_numeric) {
                 Some(v) => push(values, v),
                 None => Ok(()),
@@ -769,8 +880,8 @@ pub fn frequencies(path: impl AsRef<Path>, options: &QueryOptions, column: usize
 
 fn frequency_blocks(table: &Table<'_>, column: usize, threads: usize, block: u64) -> Result<Frequencies> {
     let need = Need::Checked(table.last_column([column]));
-    let read = |_: &Counts, range| {
-        table.read(range, need, Counts::default(), |_, _| true, |counts, row| counts.add(row.get(column).unwrap_or_default(), 1))
+    let read = |_: &Counts, piece| {
+        table.read(piece, need, Counts::default(), |_, _| true, |counts, row| counts.add(row.get(column).unwrap_or_default(), 1))
     };
     let counts = table.read_blocks(threads, block, Counts::default(), read, |total, counts| {
         total.merge(&counts)?;
@@ -789,13 +900,10 @@ pub fn stats(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> 
 }
 
 fn stats_blocks(table: &Table<'_>, threads: usize, block: u64) -> Result<Vec<(Vec<u8>, ColumnStats)>> {
-    let header = match &table.layout {
-        Layout::Csv(_) => None,
-        Layout::JsonLines(header) | Layout::JsonObjects(header, _) => Some(header),
-    };
+    let header = table.json.as_ref();
     let start = stats::Table::new(table.header.len(), header)?;
-    let read = |total: &stats::Table, range| {
-        table.read_records(range, Need::UpTo(None), total.next(header)?, |_, _| true, stats::Table::add)
+    let read = |total: &stats::Table, piece| {
+        table.read_records(piece, Need::UpTo(None), total.next(header)?, |_, _| true, stats::Table::add)
     };
     let total = table.read_blocks(threads, block, start, read, |total, part| {
         total.merge(part)?;
@@ -835,12 +943,12 @@ fn top_k_blocks(
     let need = Need::AllAfter(table.last_column([column]));
     let visible = table.visible();
     let key = |row: Row<'_>| row.get(column).and_then(parse_numeric);
-    let read = |total: &Best<OwnedRow>, range| {
+    let read = |total: &Best<OwnedRow>, piece| {
         // The keys of the best rows of this block, and all rows that were ever
         // among them.
         let part = (Best::<()>::new(k, descending), Vec::new());
         let wants = |(best, _): &(Best<()>, _), row: Row<'_>| key(row).is_some_and(|key| best.accepts(key) && total.accepts(key));
-        let part = table.read(range, need, part, wants, |(best, rows), row| {
+        let part = table.read(piece, need, part, wants, |(best, rows), row| {
             if let Some(key) = key(row) {
                 best.insert(key, ())?;
                 push(rows, (key, row.head(visible).to_owned_row()?))?;
@@ -874,8 +982,8 @@ pub fn order_by(
     let table = Table::open(path.as_ref(), options)?;
     let threads = thread_count(threads, table.bytes());
     let need = Need::AllAfter(table.last_column([]));
-    let parts = run(table.ranges(threads)?, |range| {
-        table.read(range, need, Unsorted::default(), |_, _| true, |rows, row| {
+    let parts = run(&table.pieces(threads)?, threads, |piece| {
+        table.read(piece, need, Unsorted::default(), |_, _| true, |rows, row| {
             rows.push(row.head(table.visible()), row.get(column), column)
         })
     })?;

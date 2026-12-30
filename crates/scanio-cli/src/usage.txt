@@ -1,11 +1,14 @@
-usage: scanio <file> [options]                rows
-       scanio stats <file> [options]          type, empty values, min, max and
-                                              average of every column
-       scanio freq <file> <column> [options]  how often each value occurs
-       scanio top <file> <column> [options]   the 10 rows with the largest numbers
+usage: scanio <file>... [options]                rows
+       scanio stats <file>... [options]          type, empty values, min, max and
+                                                 average of every column
+       scanio freq <file>... <column> [options]  how often each value occurs
+       scanio top <file>... <column> [options]   the 10 rows with the largest numbers
 
   <file> is CSV, NDJSON or a JSON array, by its extension. - reads a pipe, which
   is JSON if it starts with { or [. A file with the name of a command is ./stats
+
+  Several files are read as one table, in the order given. CSV files must have
+  the same columns, in any order. Empty files are skipped. --validate takes one.
 
   --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
                       OP is one of = != > >= < <=

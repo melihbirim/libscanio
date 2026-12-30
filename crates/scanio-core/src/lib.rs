@@ -9,6 +9,7 @@ mod batch;
 mod counts;
 pub mod csv;
 mod error;
+mod files;
 mod import;
 mod json;
 mod late;

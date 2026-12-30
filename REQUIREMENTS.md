@@ -37,6 +37,7 @@ Decided:
   - `scanio stats <file>`: per column its type, empty values, minimum, maximum and average.
   - `scanio freq <file> <column>`: every value and how often it occurs, most frequent first.
   - `scanio top <file> <column>`: the 10 rows with the largest numbers.
+- Several files are one table: `scanio logs/*.ndjson --count`. Columns are matched by name.
 - `--where`, `--limit` and `--format` mean the same in every command.
 - In a terminal the output is a table with aligned columns that fits the screen, and only the first 20 rows unless `--limit` says otherwise, with a note on stderr that there are more. In a pipe or a file: CSV with every row.
 
@@ -49,6 +50,7 @@ Chosen while building it:
 - `--at data.items` reads the list inside a JSON object, without keeping the object in memory. Only in the command so far. It needs an input that is one object: with several, the lists of the others would be missing, so that is an error.
 - `InvalidJson` comes with the line and the reason in the command. The packages still give only the name.
 - `stats` looks at every value, not at a sample. It finds JSON columns that only later records have, in the whole file. With `--where` it finds those of the matching records. More than 100,000 different keys are an error: then they are data and not names. In a terminal `stats` still shows every column of the file, and `freq` the first 20 values.
+- Several files give exactly what one file with all of their rows gives, on every core too. The first file with a record has the columns. A CSV file with other columns is an error before the first row. CSV and JSON do not mix. Empty files are left out, because a log of a quiet day is one. The last word of `freq` and `top` is the column. `--validate` takes one file: its row numbers would not say in which file a row is. A pipe does not go together with files. In the packages it is not offered yet.
 - `top` has the column it sorts by first in a terminal, where not every column may fit.
 - One more dependency, `terminal_size`, only in the command: the width of the screen.
 

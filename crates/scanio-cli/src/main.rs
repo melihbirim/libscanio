@@ -37,13 +37,36 @@ fn fail_path(code: u8, what: &str, path: &[u8], error: &str) -> Failure {
     fail(code, [what.as_bytes(), b" ", path, b": ", error.as_bytes()].concat())
 }
 
-/// An error from reading the data of `args`, for a person. `mistake` is where a
-/// pipe is wrong. A file is read again to find that out.
-fn explain(args: &Args, e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -> String {
+/// Which file an error from reading the data of `args` is about, if one is. With
+/// several files they are read again to find that out.
+fn culprit<'a>(args: &Args<'a>, e: Error) -> Option<&'a [u8]> {
+    if args.more.is_empty() {
+        return Some(args.path);
+    }
+    let open = |path: &[u8], more_files| Query::open(path_from_bytes(path)?, QueryOptions { more_files, ..source_options(args)? });
+    if e == Error::ColumnsDiffer {
+        // The first one that differs from those before it.
+        let same = |n: &usize| paths(&args.more[..=*n]).and_then(|more| open(args.path, more)).err() != Some(e);
+        let indexes: Vec<usize> = (0..args.more.len()).collect();
+        return args.more.get(indexes.partition_point(same)).copied();
+    }
+    let fails = |path: &&[u8]| {
+        let read = open(path, Vec::new()).and_then(|mut q| {
+            while q.advance()? {}
+            Ok(())
+        });
+        read == Err(e)
+    };
+    [args.path].into_iter().chain(args.more.iter().copied()).find(fails)
+}
+
+/// An error from reading `path`, for a person. `mistake` is where a pipe is
+/// wrong. A file is read again to find that out.
+fn explain(args: &Args, path: &[u8], e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -> String {
     let more = match e {
         Error::InvalidJson => {
-            let in_file = || find_json_mistake(path_from_bytes(args.path).ok()?, &source_options(args));
-            match mistake.or_else(|| if args.path == b"-" { None } else { in_file() }) {
+            let in_file = || find_json_mistake(path_from_bytes(path).ok()?, &source_options(args).ok()?);
+            match mistake.or_else(|| if path == b"-" { None } else { in_file() }) {
                 Some(m) => format!("line {}: {}", m.line, m.what),
                 None => return describe_error(e, extra),
             }
@@ -52,6 +75,7 @@ fn explain(args: &Args, e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -
         Error::UnknownList => {
             format!("--at {}: the input is not a JSON object with a list of that name", String::from_utf8_lossy(args.at.unwrap_or_default()))
         }
+        Error::ColumnsDiffer => "it does not have the same columns as the files before it".into(),
         Error::SeveralObjects => "--at needs an input that is one JSON object".into(),
         _ => return describe_error(e, extra),
     };
@@ -65,12 +89,27 @@ fn code_of(e: Error) -> u8 {
 }
 
 fn fail_scan(args: &Args, what: &str, e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -> Failure {
-    fail(code_of(e), format!("{what} failed: {}", explain(args, e, extra, mistake)))
+    let path = culprit(args, e);
+    let why = explain(args, path.unwrap_or_default(), e, extra, mistake);
+    match path {
+        Some(path) if !args.more.is_empty() => fail_path(code_of(e), &format!("{what} failed:"), path, &why),
+        _ => fail(code_of(e), format!("{what} failed: {why}")),
+    }
+}
+
+/// An error from before the first row.
+fn fail_open(args: &Args, e: Error, mistake: Option<Mistake>) -> Failure {
+    let path = culprit(args, e).unwrap_or(args.path);
+    fail_path(code_of(e), "cannot open", path, &explain(args, path, e, &[], mistake))
+}
+
+fn paths(list: &[&[u8]]) -> Result<Vec<PathBuf>, Error> {
+    list.iter().map(|path| path_from_bytes(path)).collect()
 }
 
 /// What says how to find the rows.
-fn source_options(args: &Args) -> QueryOptions {
-    QueryOptions { format: args.from, at: args.at.map(<[u8]>::to_vec), ..Default::default() }
+fn source_options(args: &Args) -> Result<QueryOptions, Error> {
+    Ok(QueryOptions { format: args.from, at: args.at.map(<[u8]>::to_vec), more_files: paths(&args.more)?, ..Default::default() })
 }
 
 /// For a person, next to the output.
@@ -100,6 +139,8 @@ struct Input {
     source: Source,
     format: Format,
     names: ColumnNames,
+    /// What says how to find the rows.
+    options: QueryOptions,
 }
 
 enum Source {
@@ -112,21 +153,20 @@ enum Source {
 impl Input {
     fn open(args: &Args) -> Result<Input, Failure> {
         let mut mistake = None;
-        Self::try_open(args, &mut mistake)
-            .map_err(|e| fail_path(code_of(e), "cannot open", args.path, &explain(args, e, &[], mistake)))
+        Self::try_open(args, &mut mistake).map_err(|e| fail_open(args, e, mistake))
     }
 
     fn try_open(args: &Args, mistake: &mut Option<Mistake>) -> Result<Input, Error> {
         let (query, path) = if args.path == b"-" {
-            (Query::from_stream(Box::new(io::stdin()), source_options(args), mistake)?, None)
+            (Query::from_stream(Box::new(io::stdin()), source_options(args)?, mistake)?, None)
         } else {
             let path = path_from_bytes(args.path)?;
-            (Query::open(&path, source_options(args))?, Some(path))
+            (Query::open(&path, source_options(args)?)?, Some(path))
         };
         let format = query.format();
         let names = ColumnNames::new(query.header().to_vec(), format);
         let source = path.map_or_else(|| Source::Pipe(Box::new(query)), Source::File);
-        Ok(Input { source, format, names })
+        Ok(Input { source, format, names, options: source_options(args)? })
     }
 
     /// The columns of a comma-separated list.
@@ -167,7 +207,21 @@ impl Input {
     }
 }
 
+/// Several files are read as one format.
+fn check_formats(args: &Args) -> Result<(), Failure> {
+    let format = |path: &[u8]| path_from_bytes(path).map(|path| Format::of(&path));
+    let other = args.more.iter().find(|path| args.from.is_none() && format(path) != format(args.path));
+    match other {
+        None => Ok(()),
+        Some(other) => {
+            let text = [b"one of ", args.path, b" and ", other, b" is CSV and the other JSON. If not, use --from"].concat();
+            Err(fail(2, text))
+        }
+    }
+}
+
 fn run(args: &Args) -> Result<u8, Failure> {
+    check_formats(args)?;
     let default = if io::stdout().is_terminal() { OutputFormat::Table } else { OutputFormat::Csv };
     let format = args.format.unwrap_or(default);
     let mut out = Output::new(format, !args.no_header);
@@ -181,7 +235,7 @@ fn run(args: &Args) -> Result<u8, Failure> {
             let mut input = Input::open(args)?;
             let predicates = parse_where(&mut input.names, args.predicates.unwrap_or_default())
                 .map_err(|e| fail(2, format!("bad --where: {e}")))?;
-            let options = QueryOptions { predicates, negate: args.negate, ..source_options(args) };
+            let options = QueryOptions { predicates, negate: args.negate, ..std::mem::take(&mut input.options) };
             match (args.command, args.group_by) {
                 (Command::Stats, _) => stats(args, input, options, &mut out)?,
                 (Command::Freq, _) => freq(args, input, options, &mut out)?,
@@ -219,7 +273,7 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
         Source::File(path) => (Query::open(path, options), false),
         Source::Pipe(q) => (q.configure(options), true),
     };
-    let mut q = query.map_err(|e| fail_path(1, "cannot open", args.path, &explain(args, e, &[], None)))?;
+    let mut q = query.map_err(|e| fail_open(args, e, None))?;
     out.start(q.names().into_iter().map(<[u8]>::to_vec).collect(), Vec::new());
     let mut any = false;
     loop {
@@ -387,11 +441,11 @@ fn read_schema(path: &[u8]) -> Result<Vec<u8>, Error> {
 fn validate(args: &Args, schema_path: &[u8], out: &mut Output) -> Result<u8, Failure> {
     let schema = read_schema(schema_path).map_err(|e| fail_path(2, "cannot read schema", schema_path, e.name()))?;
     let mut mistake = None;
-    let opened = match args.path {
-        b"-" => Query::from_stream(Box::new(io::stdin()), source_options(args), &mut mistake).and_then(|q| Validator::from_query(q, &schema)),
-        path => path_from_bytes(path).and_then(|path| Validator::open_as(path, source_options(args), &schema)),
-    };
-    let mut v = opened.map_err(|e| fail_path(code_of(e), "cannot validate", args.path, &explain(args, e, &[], mistake)))?;
+    let opened = source_options(args).and_then(|options| match args.path {
+        b"-" => Query::from_stream(Box::new(io::stdin()), options, &mut mistake).and_then(|q| Validator::from_query(q, &schema)),
+        path => Validator::open_as(path_from_bytes(path)?, options, &schema),
+    });
+    let mut v = opened.map_err(|e| fail_path(code_of(e), "cannot validate", args.path, &explain(args, args.path, e, &[], mistake)))?;
     let extra = v.extra_columns().to_vec();
     let failed = |e: Error, mistake| fail_scan(args, "validate", e, &extra, mistake);
 
