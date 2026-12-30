@@ -2,7 +2,8 @@
 
 ## Current priority: 1.0
 
-One well tested release instead of several small ones. No date.
+One well tested release instead of several small ones. The version is set and the
+[release notes](docs/releases/v1.0.0.md) are written. It is published by pushing the tag `v1.0.0`.
 
 The Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history.
 

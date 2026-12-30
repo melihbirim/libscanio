@@ -156,6 +156,7 @@ jobs:
           files: release/*
           tag_name: ${{ github.ref_name }}
           name: libscanio ${{ needs.validate.outputs.version }}
+          body_path: docs/releases/${{ github.ref_name }}.md
           generate_release_notes: true
           fail_on_unmatched_files: true
 
@@ -231,7 +232,7 @@ jobs:
               desc "Scan huge CSV, NDJSON and JSON files without loading them into memory"
               homepage "https://github.com/melihbirim/libscanio"
               version "${version}"
-              license "MIT"
+              license "Apache-2.0"
 
               on_macos do
                 on_arm do

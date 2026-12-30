@@ -1,17 +1,19 @@
 # Releases
 
-Publishing a stable GitHub release runs `.github/workflows/release.yml`:
+**Pushing a tag `vX.Y.Z` publishes.** It runs `.github/workflows/release.yml`:
 
-1. Check that both package names are `libscanio` and both versions match the
-   release tag (`vX.Y.Z`). Prereleases are rejected by this workflow.
-2. Build C libraries and call `packages.yml` to build and test Python wheels
-   and Node binaries from the release's commit.
-3. Attach C libraries, Python wheels, and the npm tarball to the GitHub release.
+1. Check that both package names are `libscanio`, that both versions match the
+   tag, and that `docs/releases/vX.Y.Z.md` exists. Prereleases are rejected.
+2. Build the C libraries and the CLI, and call `packages.yml` to build and test
+   Python wheels and Node binaries from the tagged commit.
+3. Create the GitHub release with these files and the notes from `docs/releases`.
 4. Upload the wheels to PyPI and the npm tarball to npm using trusted publishing.
+5. Update the Homebrew formula in `melihbirim/homebrew-libscanio`, with the
+   secret `HOMEBREW_TAP_TOKEN`.
 
 All builds must pass before registry publishing starts. Publishing jobs live
 in `release.yml`, so use that filename for both registries' trusted publishers.
-Neither registry requires a token stored in GitHub Secrets.
+Neither PyPI nor npm requires a token stored in GitHub Secrets.
 
 ## One-time registry setup
 
@@ -54,13 +56,13 @@ already-created release, rerun only failed jobs in Actions.
 
 ## Publish the next version
 
-1. Update `python/pyproject.toml` and `node/package.json` to the same version.
-2. Merge the changes and wait for CI. Keep package README examples current.
-3. On GitHub, draft a release with the matching tag, for example `v0.1.1`,
-   targeting the reviewed commit on `main`.
-4. Publish the GitHub release. Creating or pushing a tag alone does not publish
-   packages. Draft releases do not publish packages either.
-5. Check the Release workflow and the package pages on PyPI and npm.
+1. Update `python/pyproject.toml`, `node/package.json` and the install commands in
+   both package READMEs to the same version, and write `docs/releases/vX.Y.Z.md`.
+2. Merge the changes and wait for CI.
+3. Tag the reviewed commit on `main` and push the tag:
+   `git tag v1.0.0 <commit> && git push origin v1.0.0`. This publishes; there is
+   no further confirmation.
+4. Check the Release workflow and the package pages on PyPI and npm.
 
 npm `0.1.0` was published manually and cannot be overwritten. Use a new version
 for the next release. Registry publications are independent, not atomic: if one
@@ -70,10 +72,10 @@ Never move a published version's tag to different code.
 
 ## Build without publishing
 
-Run `Release` manually in Actions with `npm_only_tag` blank to build the same artifacts without uploading
-to registries or modifying a GitHub release. `Build packages` also runs on
-relevant pull requests and can be run manually; it builds only Python and npm
-artifacts and never publishes.
+A pull request that changes `release.yml` or `scripts/check_release.py` runs every
+build of a release and publishes nothing. `Build packages` also runs on relevant
+pull requests and can be run manually; it builds only Python and npm artifacts
+and never publishes.
 
 The package matrix produces:
 
@@ -88,13 +90,7 @@ the assembled tarball is installed and smoke-tested on Linux. Source distributio
 are not published because the Python source package requires the parent
 repository to build.
 
-## Retry npm after an interrupted publication
+## After an interrupted publication
 
-If PyPI succeeded but npm failed, fix the cause and rerun only npm. When the
-workflow itself needs a correction, merge the correction on main without moving
-the existing release tag. Run `Release` manually on main with `npm_only_tag` set
-to that tag (for example, `v0.1.1`). This downloads the exact npm tarball already
-attached to the GitHub release, verifies its package name/version, and publishes
-it using trusted publishing. It does not rebuild or republish Python wheels.
-The tag must match the current manifests. Normal blank manual runs remain
-build-only. If npm already has the version, it refuses to overwrite it.
+If one registry succeeded and the other failed, fix the cause and rerun only the
+failed jobs of the same run in Actions. They use the artifacts already built.
