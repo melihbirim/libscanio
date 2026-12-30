@@ -45,6 +45,9 @@ Chosen while building it:
 - `-` as the file reads a pipe. JSON is recognised by a `{` or `[` at the start, and `--from csv` or `--from ndjson` overrules that. A pipe is read on one thread, so it is slower than a file.
 - Rows of a pipe are shown as they arrive, so `tail -f app.log | scanio -` works.
 - A file with the name of a command is read with `./stats`.
+- A JSON object may go over several lines, in the packages too: found by testing with real files from GitHub, where 24 did not work. It is kept in memory as a whole, like any row.
+- `--at data.items` reads the list inside a JSON object, without keeping the object in memory. Only in the command so far. It needs an input that is one object: with several, the lists of the others would be missing, so that is an error.
+- `InvalidJson` comes with the line and the reason in the command. The packages still give only the name.
 - `stats` looks at every value, not at a sample. It finds JSON columns that only later records have, in the whole file. With `--where` it finds those of the matching records. More than 100,000 different keys are an error: then they are data and not names. In a terminal `stats` still shows every column of the file, and `freq` the first 20 values.
 - `top` has the column it sorts by first in a terminal, where not every column may fit.
 - One more dependency, `terminal_size`, only in the command: the width of the screen.

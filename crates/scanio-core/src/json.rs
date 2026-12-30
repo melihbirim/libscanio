@@ -414,6 +414,11 @@ enum End {
     Column,
 }
 
+/// Checks a record as strictly as reading all of its columns does.
+pub(crate) fn check_object(line: &[u8]) -> Result<()> {
+    skip_object(line, object_start(line)?, 1).map(|_| ())
+}
+
 /// Checks the object at `open`. Returns the position after it.
 pub(crate) fn skip_object(line: &[u8], open: usize, depth: usize) -> Result<usize> {
     JsonFields::default().object(line, open, depth, None)
@@ -594,7 +599,7 @@ pub(crate) fn trim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
 }
 
 /// Appends the value of a JSON string whose content is `raw`.
-fn decode_string(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn decode_string(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let unit = |at: usize| {
         let digits = raw.get(at..at + 4).ok_or(Error::InvalidUnicodeEscape)?;
         parse_unsigned(digits, 16, 0xffff).map(|v| v as u32).ok_or(Error::InvalidUnicodeEscape)

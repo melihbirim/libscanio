@@ -69,7 +69,7 @@ impl Scanner {
     }
 
     pub(crate) fn has_more(&self) -> bool {
-        self.reader.has_more(true)
+        self.reader.has_more()
     }
 
     pub fn header(&self) -> &[Vec<u8>] {

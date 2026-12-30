@@ -8,9 +8,10 @@ use crate::error::{Error, Result};
 use crate::limits::InputLimits;
 use crate::json::JsonHeader;
 use crate::memory::reserve;
+use crate::mistake::Mistake;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
-use crate::reader::{ChunkReader, DEFAULT_CHUNK_SIZE};
+use crate::reader::{ChunkReader, Shape, DEFAULT_CHUNK_SIZE};
 use crate::row::{Row, Span};
 use crate::scanner::{Scanner, ScannerOptions};
 
@@ -139,6 +140,9 @@ pub struct QueryOptions {
     /// part of the rows if `columns` asks for them. If no record has one of them,
     /// reading ends with an `UnknownColumn` error.
     pub extra_columns: Vec<Vec<u8>>,
+    /// For JSON: the list whose elements are the records, such as `data.items`, if
+    /// it is inside an object. Then the input must be that one object.
+    pub at: Option<Vec<u8>>,
 }
 
 enum Source {
@@ -180,6 +184,7 @@ impl Query {
     pub fn open(path: impl AsRef<Path>, options: QueryOptions) -> Result<Query> {
         let path = path.as_ref();
         let source = match options.format.unwrap_or_else(|| Format::of(path)) {
+            Format::Csv if options.at.is_some() => return Err(Error::UnknownList),
             Format::Csv if !options.extra_columns.is_empty() => return Err(Error::UnknownColumn),
             Format::Csv => Source::Csv(Box::new(Scanner::open(path, options.csv())?)),
             Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::open(path, options.ndjson())?)),
@@ -189,6 +194,7 @@ impl Query {
 
     pub fn from_bytes(bytes: impl Into<Vec<u8>>, format: Format, options: QueryOptions) -> Result<Query> {
         let source = match format {
+            Format::Csv if options.at.is_some() => return Err(Error::UnknownList),
             Format::Csv if !options.extra_columns.is_empty() => return Err(Error::UnknownColumn),
             Format::Csv => Source::Csv(Box::new(Scanner::from_bytes(bytes, options.csv())?)),
             Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::from_bytes(bytes, options.ndjson())?)),
@@ -198,18 +204,20 @@ impl Query {
 
     /// Reads a pipe, which can only be read once. By default it is JSON if it
     /// starts with `{` or `[`, and else CSV. The names are known only now, so the
-    /// options that need them follow in [`Query::configure`].
-    pub fn from_stream(stream: Box<dyn Read + Send>, format: Option<Format>) -> Result<Query> {
-        let options = QueryOptions::default();
+    /// options that need them follow in [`Query::configure`]. Of `options` only
+    /// `format` and `at` are used. `mistake` is set if the error is about it.
+    pub fn from_stream(stream: Box<dyn Read + Send>, options: QueryOptions, mistake: &mut Option<Mistake>) -> Result<Query> {
+        let options = QueryOptions { format: options.format, at: options.at, ..Default::default() };
         let mut reader = ChunkReader::from_stream(stream, DEFAULT_CHUNK_SIZE)?;
-        let format = match format {
+        let format = match options.format {
             Some(format) => format,
             None if matches!(reader.first_byte()?, Some(b'{' | b'[')) => Format::Ndjson,
             None => Format::Csv,
         };
         let source = match format {
+            Format::Csv if options.at.is_some() => return Err(Error::UnknownList),
             Format::Csv => Source::Csv(Box::new(Scanner::start(reader, options.csv())?)),
-            Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::start(reader, options.ndjson())?)),
+            Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::start(reader, options.ndjson(), mistake)?)),
         };
         Ok(Self::new(source, options))
     }
@@ -219,6 +227,15 @@ impl Query {
     pub fn configure(mut self, options: QueryOptions) -> Result<Query> {
         self.add_columns(&options.extra_columns)?;
         Ok(Self::new(self.source, options))
+    }
+
+    /// Where and why reading failed with `InvalidJson`. Only known for pipes: use
+    /// [`find_json_mistake`] for files.
+    pub fn mistake(&self) -> Option<Mistake> {
+        match &self.source {
+            Source::Csv(_) => None,
+            Source::Ndjson(s) => s.mistake(),
+        }
     }
 
     /// Whether the next row can be read without waiting for a pipe.
@@ -365,10 +382,11 @@ impl Query {
         }
     }
 
-    pub(crate) fn into_json_header(self) -> Option<JsonHeader> {
+    /// The header, how the records follow each other and where they start.
+    pub(crate) fn into_json_parts(self) -> Option<(JsonHeader, Shape, u64)> {
         match self.source {
             Source::Csv(_) => None,
-            Source::Ndjson(s) => Some(s.into_header()),
+            Source::Ndjson(s) => Some(s.into_parts()),
         }
     }
 
@@ -415,6 +433,19 @@ impl Query {
     }
 }
 
+/// Where and why reading a JSON file fails, by reading it again up to there. Of
+/// `options` only `at` is used.
+pub fn find_json_mistake(path: impl AsRef<Path>, options: &QueryOptions) -> Option<Mistake> {
+    let mut reader = ChunkReader::open(path.as_ref(), DEFAULT_CHUNK_SIZE).ok()?;
+    reader.count_lines_read();
+    let mut mistake = None;
+    let options = NdjsonOptions { at: options.at.clone(), ..Default::default() };
+    match NdjsonScanner::start(reader, options, &mut mistake) {
+        Ok(mut scanner) => scanner.find_mistake(),
+        Err(_) => mistake,
+    }
+}
+
 impl QueryOptions {
     pub(crate) fn delimiter(&self) -> u8 {
         self.delimiter.unwrap_or(b',')
@@ -435,6 +466,7 @@ impl QueryOptions {
             chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
             stop_after_column: self.stop_after_column,
             extra_columns: self.extra_columns.clone(),
+            at: self.at.clone(),
         }
     }
 }

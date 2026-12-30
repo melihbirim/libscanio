@@ -41,6 +41,7 @@ scanio top <file> <column> [options]   the 10 rows with the largest numbers
   --not                invert --where: emit the rows it REJECTS
   --format <fmt>       csv (default), ndjson, or table (default in a terminal)
   --no-header          no line with the column names before CSV rows
+  --at <list>          the rows are in this list inside the JSON object, e.g. data.items
   --from <fmt>         read the file as csv or ndjson, whatever its name is
 ```
 

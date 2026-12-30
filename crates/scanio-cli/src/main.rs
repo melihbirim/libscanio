@@ -15,8 +15,8 @@ use std::process::ExitCode;
 use args::{Args, Command, OutputFormat, ValidateOutput, USAGE};
 use output::Output;
 use scanio_core::{
-    describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer,
-    ColumnNames, Error, Format, OwnedRow, Query, QueryOptions, Validator, MAX_KEYS,
+    describe_error, find_json_mistake, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer,
+    ColumnNames, Error, Format, Mistake, OwnedRow, Query, QueryOptions, Validator, MAX_KEYS,
 };
 
 const MAX_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
@@ -33,18 +33,44 @@ fn fail(code: u8, message: impl Into<Vec<u8>>) -> Failure {
 }
 
 /// `cannot open <path>: <error>`
-fn fail_path(code: u8, what: &str, path: &[u8], e: Error) -> Failure {
-    fail(code, [what.as_bytes(), b" ", path, b": ", e.name().as_bytes()].concat())
+fn fail_path(code: u8, what: &str, path: &[u8], error: &str) -> Failure {
+    fail(code, [what.as_bytes(), b" ", path, b": ", error.as_bytes()].concat())
 }
 
-/// A column that no record has is a wrong request, although it takes a whole scan
-/// to find out.
-fn fail_scan(what: &str, e: Error, extra: &[Vec<u8>]) -> Failure {
-    let mut why = describe_error(e, extra);
-    if e == Error::TooManyFields {
-        why += &format!(": more than {MAX_KEYS} different JSON keys");
-    }
-    fail(if e == Error::UnknownColumn { 2 } else { 1 }, format!("{what} failed: {why}"))
+/// An error from reading the data of `args`, for a person. `mistake` is where a
+/// pipe is wrong. A file is read again to find that out.
+fn explain(args: &Args, e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -> String {
+    let more = match e {
+        Error::InvalidJson => {
+            let in_file = || find_json_mistake(path_from_bytes(args.path).ok()?, &source_options(args));
+            match mistake.or_else(|| if args.path == b"-" { None } else { in_file() }) {
+                Some(m) => format!("line {}: {}", m.line, m.what),
+                None => return describe_error(e, extra),
+            }
+        }
+        Error::TooManyFields => format!("more than {MAX_KEYS} different JSON keys"),
+        Error::UnknownList => {
+            format!("--at {}: the input is not a JSON object with a list of that name", String::from_utf8_lossy(args.at.unwrap_or_default()))
+        }
+        Error::SeveralObjects => "--at needs an input that is one JSON object".into(),
+        _ => return describe_error(e, extra),
+    };
+    format!("{}: {more}", e.name())
+}
+
+/// 2 if the request was wrong. A column that no record has is one, although it
+/// takes a whole scan to find out.
+fn code_of(e: Error) -> u8 {
+    if matches!(e, Error::UnknownColumn | Error::UnknownList | Error::SeveralObjects | Error::BadSchema) { 2 } else { 1 }
+}
+
+fn fail_scan(args: &Args, what: &str, e: Error, extra: &[Vec<u8>], mistake: Option<Mistake>) -> Failure {
+    fail(code_of(e), format!("{what} failed: {}", explain(args, e, extra, mistake)))
+}
+
+/// What says how to find the rows.
+fn source_options(args: &Args) -> QueryOptions {
+    QueryOptions { format: args.from, at: args.at.map(<[u8]>::to_vec), ..Default::default() }
 }
 
 /// For a person, next to the output.
@@ -85,15 +111,17 @@ enum Source {
 
 impl Input {
     fn open(args: &Args) -> Result<Input, Failure> {
-        Self::try_open(args).map_err(|e| fail_path(1, "cannot open", args.path, e))
+        let mut mistake = None;
+        Self::try_open(args, &mut mistake)
+            .map_err(|e| fail_path(code_of(e), "cannot open", args.path, &explain(args, e, &[], mistake)))
     }
 
-    fn try_open(args: &Args) -> Result<Input, Error> {
+    fn try_open(args: &Args, mistake: &mut Option<Mistake>) -> Result<Input, Error> {
         let (query, path) = if args.path == b"-" {
-            (Query::from_stream(Box::new(io::stdin()), args.from)?, None)
+            (Query::from_stream(Box::new(io::stdin()), source_options(args), mistake)?, None)
         } else {
             let path = path_from_bytes(args.path)?;
-            (Query::open(&path, QueryOptions { format: args.from, ..Default::default() })?, Some(path))
+            (Query::open(&path, source_options(args))?, Some(path))
         };
         let format = query.format();
         let names = ColumnNames::new(query.header().to_vec(), format);
@@ -122,6 +150,7 @@ impl Input {
     /// Runs `on_file` with every core, or `on_query` on this thread.
     fn read<T>(
         self,
+        args: &Args,
         what: &str,
         options: QueryOptions,
         on_file: impl FnOnce(PathBuf, &QueryOptions) -> Result<T, Error>,
@@ -129,11 +158,12 @@ impl Input {
     ) -> Result<T, Failure> {
         let options = QueryOptions { format: Some(self.format), extra_columns: self.names.extra(), ..options };
         let extra = options.extra_columns.clone();
+        let mut mistake = None;
         match self.source {
             Source::File(path) => on_file(path, &options),
-            Source::Pipe(q) => q.configure(options).and_then(|mut q| on_query(&mut q)),
+            Source::Pipe(q) => q.configure(options).and_then(|mut q| on_query(&mut q).inspect_err(|_| mistake = q.mistake())),
         }
-        .map_err(|e| fail_scan(what, e, &extra))
+        .map_err(|e| fail_scan(args, what, e, &extra, mistake))
     }
 }
 
@@ -151,13 +181,13 @@ fn run(args: &Args) -> Result<u8, Failure> {
             let mut input = Input::open(args)?;
             let predicates = parse_where(&mut input.names, args.predicates.unwrap_or_default())
                 .map_err(|e| fail(2, format!("bad --where: {e}")))?;
-            let options = QueryOptions { predicates, negate: args.negate, ..Default::default() };
+            let options = QueryOptions { predicates, negate: args.negate, ..source_options(args) };
             match (args.command, args.group_by) {
                 (Command::Stats, _) => stats(args, input, options, &mut out)?,
                 (Command::Freq, _) => freq(args, input, options, &mut out)?,
                 (Command::Top, _) => top(args, input, options, &mut out)?,
-                (Command::Rows, Some((group, agg))) => grouped(input, group, agg, options, &mut out)?,
-                (Command::Rows, None) if args.count_only => count(input, options, &mut out)?,
+                (Command::Rows, Some((group, agg))) => grouped(args, input, group, agg, options, &mut out)?,
+                (Command::Rows, None) if args.count_only => count(args, input, options, &mut out)?,
                 (Command::Rows, None) => rows(args, input, options, &mut out)?,
             }
             0
@@ -169,8 +199,8 @@ fn run(args: &Args) -> Result<u8, Failure> {
     Ok(code)
 }
 
-fn count(input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
-    let n = input.read("scan", options, |path, options| parallel::count_rows_where(path, options, 0), Query::count)?;
+fn count(args: &Args, input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
+    let n = input.read(args, "scan", options, |path, options| parallel::count_rows_where(path, options, 0), Query::count)?;
     write_integer(out.raw(), n as u64);
     out.raw().push(b'\n');
     out.flush()
@@ -189,7 +219,7 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
         Source::File(path) => (Query::open(path, options), false),
         Source::Pipe(q) => (q.configure(options), true),
     };
-    let mut q = query.map_err(|e| fail_path(1, "cannot open", args.path, e))?;
+    let mut q = query.map_err(|e| fail_path(1, "cannot open", args.path, &explain(args, e, &[], None)))?;
     out.start(q.names().into_iter().map(<[u8]>::to_vec).collect(), Vec::new());
     let mut any = false;
     loop {
@@ -197,7 +227,7 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
         if is_pipe && !q.has_more() {
             out.pause()?;
         }
-        if !q.advance().map_err(|e| fail_scan("scan", e, q.extra_columns()))? || !out.row(q.row().iter())? {
+        if !q.advance().map_err(|e| fail_scan(args, "scan", e, q.extra_columns(), q.mistake()))? || !out.row(q.row().iter())? {
             break;
         }
         any = true;
@@ -210,7 +240,7 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
 }
 
 fn stats(args: &Args, input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
-    let columns = input.read("scan", options, |path, options| parallel::stats(path, options, 0), scanio_core::stats)?;
+    let columns = input.read(args, "scan", options, |path, options| parallel::stats(path, options, 0), scanio_core::stats)?;
     out.without_limit();
     let titles = ["column", "type", "count", "empty", "min", "max", "avg"];
     for (at, (name, c)) in columns.iter().take(args.limit.unwrap_or(usize::MAX)).enumerate() {
@@ -231,6 +261,7 @@ fn stats(args: &Args, input: Input, options: QueryOptions, out: &mut Output) -> 
 fn freq(args: &Args, mut input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
     let column = input.column("column", args.column)?;
     let values = input.read(
+        args,
         "scan",
         options,
         |path, options| parallel::frequencies(path, options, column, 0),
@@ -271,6 +302,7 @@ fn top(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outpu
         options.columns = Some(columns.iter().copied().chain([column]).collect());
     }
     let found = input.read(
+        args,
         "scan",
         options,
         |path, options| parallel::top_k(path, options, key, k, true, 0),
@@ -289,10 +321,11 @@ fn top(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outpu
     Ok(())
 }
 
-fn grouped(mut input: Input, group: &[u8], agg: &[u8], options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
+fn grouped(args: &Args, mut input: Input, group: &[u8], agg: &[u8], options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
     let (group_column, agg_column) = (input.column("--group-by column", group)?, input.column("--agg column", agg)?);
     let mut groups = input
         .read(
+            args,
             "group-by",
             options,
             |path, options| parallel::group_by(path, options, group_column, agg_column, 0),
@@ -352,17 +385,15 @@ fn read_schema(path: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 fn validate(args: &Args, schema_path: &[u8], out: &mut Output) -> Result<u8, Failure> {
-    let schema = read_schema(schema_path).map_err(|e| fail_path(2, "cannot read schema", schema_path, e))?;
-    let open = || match args.path {
-        b"-" => Validator::from_query(Query::from_stream(Box::new(io::stdin()), args.from)?, &schema),
-        path => Validator::open_as(path_from_bytes(path)?, args.from, &schema),
+    let schema = read_schema(schema_path).map_err(|e| fail_path(2, "cannot read schema", schema_path, e.name()))?;
+    let mut mistake = None;
+    let opened = match args.path {
+        b"-" => Query::from_stream(Box::new(io::stdin()), source_options(args), &mut mistake).and_then(|q| Validator::from_query(q, &schema)),
+        path => path_from_bytes(path).and_then(|path| Validator::open_as(path, source_options(args), &schema)),
     };
-    let mut v = open().map_err(|e| {
-        let code = if matches!(e, Error::BadSchema | Error::UnknownColumn) { 2 } else { 1 };
-        fail_path(code, "cannot validate", args.path, e)
-    })?;
+    let mut v = opened.map_err(|e| fail_path(code_of(e), "cannot validate", args.path, &explain(args, e, &[], mistake)))?;
     let extra = v.extra_columns().to_vec();
-    let failed = |e: Error| fail_scan("validate", e, &extra);
+    let failed = |e: Error, mistake| fail_scan(args, "validate", e, &extra, mistake);
 
     if args.validate_output == ValidateOutput::Report {
         let max_errors = match args.max_errors {
@@ -370,8 +401,8 @@ fn validate(args: &Args, schema_path: &[u8], out: &mut Output) -> Result<u8, Fai
             Some(0) => usize::MAX,
             Some(n) => n,
         };
-        let report = v.report(max_errors).map_err(failed)?;
-        report.write_json(out.raw()).map_err(failed)?;
+        let report = v.report(max_errors).map_err(|e| failed(e, v.mistake()))?;
+        report.write_json(out.raw()).map_err(|e| failed(e, None))?;
         out.raw().push(b'\n');
         out.flush()?;
         return Ok((report.rows_invalid > 0) as u8);
@@ -379,7 +410,7 @@ fn validate(args: &Args, schema_path: &[u8], out: &mut Output) -> Result<u8, Fai
 
     let want_valid = args.validate_output == ValidateOutput::Valid;
     out.start(v.header().to_vec(), Vec::new());
-    while v.advance().map_err(failed)? {
+    while v.advance().map_err(|e| failed(e, v.mistake()))? {
         if v.errors().is_empty() == want_valid && !out.row(v.row().iter())? {
             break;
         }

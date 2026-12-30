@@ -7,8 +7,10 @@ use std::path::Path;
 use memchr::memchr;
 
 use crate::error::{Error, Result};
+use crate::json::decode_string;
 use crate::limits::InputLimits;
-use crate::memory::{append, zeroed};
+use crate::memory::{append, push, zeroed};
+use crate::mistake::{find_mistake, Mistake};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -38,10 +40,65 @@ pub(crate) fn open_file(path: &Path) -> Result<(File, u64)> {
 }
 
 /// Whether only white space and commas are in `data`, the text between two
-/// objects of an array.
+/// objects.
 #[inline]
-pub(crate) fn separates(data: &[u8]) -> bool {
+fn separates(data: &[u8]) -> bool {
     data.iter().all(|c| matches!(c, b',' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Where the next object of `data` or the end of the list is, if there is only
+/// white space before it, and in a list commas. Else the position of what is
+/// there.
+#[inline]
+pub(crate) fn next_start(data: &[u8], shape: Shape) -> std::result::Result<Option<usize>, usize> {
+    let is_list = shape == Shape::List;
+    let found = data.iter().position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r') && !(is_list && *c == b','));
+    match found {
+        Some(i) if data[i] == b'{' || (is_list && data[i] == b']') => Ok(Some(i)),
+        Some(i) => Err(i),
+        None => Ok(None),
+    }
+}
+
+/// Whether an object that has got as far as `start`, the first line, can go on
+/// with `next`.
+fn may_follow(start: &[u8], next: u8) -> bool {
+    let is_value = !matches!(next, b',' | b':' | b'}' | b']');
+    match start.iter().rev().find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n')) {
+        Some(b'{') => matches!(next, b'"' | b'}'),
+        Some(b'[') => is_value || next == b']',
+        Some(b':') => is_value,
+        Some(b',') if innermost(start) == Some(b'[') => is_value,
+        Some(b',') => next == b'"',
+        _ => !is_value,
+    }
+}
+
+/// The last bracket in `text` that is not closed.
+fn innermost(text: &[u8]) -> Option<u8> {
+    let mut open = Vec::new();
+    let mut pos = 0;
+    while let Some(&c) = text.get(pos) {
+        match c {
+            b'"' => {
+                pos += 1;
+                while text.get(pos).is_some_and(|&c| c != b'"') {
+                    pos += 1 + (text[pos] == b'\\') as usize;
+                }
+            }
+            b'{' | b'[' => open.push(c),
+            b'}' | b']' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    open.pop()
+}
+
+fn count_newlines(data: &[u8]) -> usize {
+    memchr::memchr_iter(b'\n', data).count()
 }
 
 /// Where the current record is. Records that fit in one chunk stay in the
@@ -52,15 +109,34 @@ pub(crate) enum Record {
     Joined { end: usize },
 }
 
+/// How the records of a JSON input follow each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// One object on each line.
+    Lines,
+    /// `[{...}, {...}]`
+    List,
+    /// Objects over several lines, one or more.
+    Objects,
+}
+
 pub(crate) struct ChunkReader {
     input: Input,
     chunk: Vec<u8>,
     len: usize,
     pos: usize,
     eof: bool,
-    /// The closing `]` of an array has been read.
-    array_ended: bool,
+    shape: Shape,
+    /// The closing `]` of the list has been read.
+    list_ended: bool,
+    /// How many objects are open around the list.
+    outer: usize,
     joined: Vec<u8>,
+    /// Where `chunk` starts in the input.
+    base: u64,
+    /// The lines before `chunk`, if they are counted.
+    lines: Option<usize>,
+    mistake: Option<Mistake>,
 }
 
 /// Follows one JSON object from its `{` to the matching `}`.
@@ -126,8 +202,9 @@ impl ChunkReader {
         Read::by_ref(&mut file).take(BOM.len() as u64).read_to_end(&mut start)?;
         if start != BOM {
             file.rewind()?;
+            return Self::new(Input::File(file), chunk_size);
         }
-        Self::new(Input::File(file), chunk_size)
+        Ok(ChunkReader { base: BOM.len() as u64, ..Self::new(Input::File(file), chunk_size)? })
     }
 
     pub(crate) fn from_bytes(bytes: Vec<u8>, chunk_size: usize) -> Result<ChunkReader> {
@@ -155,14 +232,32 @@ impl ChunkReader {
         if start != BOM {
             stream = Box::new(Cursor::new(start).chain(stream));
         }
-        Self::new(Input::Stream(stream), chunk_size)
+        // It cannot be read again to find a mistake.
+        Ok(ChunkReader { lines: Some(0), ..Self::new(Input::Stream(stream), chunk_size)? })
     }
 
     fn new(input: Input, chunk_size: usize) -> Result<ChunkReader> {
-        Ok(ChunkReader { input, chunk: zeroed(chunk_size)?, len: 0, pos: 0, eof: false, array_ended: false, joined: Vec::new() })
+        Ok(ChunkReader {
+            input,
+            chunk: zeroed(chunk_size)?,
+            len: 0,
+            pos: 0,
+            eof: false,
+            shape: Shape::Lines,
+            list_ended: false,
+            outer: 0,
+            joined: Vec::new(),
+            base: 0,
+            lines: None,
+            mistake: None,
+        })
     }
 
     pub(crate) fn fill(&mut self) -> Result<()> {
+        if let Some(lines) = &mut self.lines {
+            *lines += count_newlines(&self.chunk[..self.len]);
+        }
+        self.base += self.len as u64;
         self.len = 0;
         self.pos = 0;
         self.read_more()
@@ -203,22 +298,289 @@ impl ChunkReader {
     }
 
     /// Whether the next line, or any of the next object, has been read already.
-    pub(crate) fn has_more(&self, lines: bool) -> bool {
-        if lines { memchr(b'\n', self.pending()).is_some() } else { !self.pending().is_empty() }
+    pub(crate) fn has_more(&self) -> bool {
+        if self.shape == Shape::Lines { memchr(b'\n', self.pending()).is_some() } else { !separates(self.pending()) }
     }
 
-    /// Skips white space, and a `[` if it comes next.
-    pub(crate) fn starts_an_array(&mut self) -> Result<bool> {
-        while !self.eof {
-            if let Some(i) = first_text(self.pending()) {
-                self.pos += i;
-                let is_array = self.chunk[self.pos] == b'[';
-                self.pos += is_array as usize;
-                return Ok(is_array);
+    /// Finds out how the records follow each other, and moves to the first one.
+    /// Returns it too if it had to be read for that. `at` is the name of a list
+    /// inside an object, such as `data.items`, whose elements are the records.
+    pub(crate) fn find_records(&mut self, at: Option<&[u8]>, limits: &InputLimits) -> Result<(Shape, u64, Option<Record>)> {
+        let first = self.skip_space()?;
+        if let Some(at) = at {
+            if first != Some(b'{') || !self.enter(at)? {
+                return Err(Error::UnknownList);
+            }
+            self.shape = Shape::List;
+        } else if first == Some(b'[') {
+            self.pos += 1;
+            self.shape = Shape::List;
+        }
+        let start = self.base + self.pos as u64;
+        let record = if self.shape == Shape::Lines && first == Some(b'{') { Some(self.first_object(limits)?) } else { None };
+        Ok((self.shape, start, record))
+    }
+
+    /// The first line, or if its object goes on after it, the whole object.
+    fn first_object(&mut self, limits: &InputLimits) -> Result<Record> {
+        let Some(line) = self.next_line(limits)? else { return Err(Error::InvalidJson) };
+        let mut scan = ObjectScan::default();
+        scan.start();
+        // Text before the brace was skipped.
+        if scan.find_end(&self.get(line)[1..]).is_some() {
+            return Ok(line);
+        }
+        if let Record::Chunk { start, end } = line {
+            append(&mut self.joined, &self.chunk[start..end])?;
+        }
+        push(&mut self.joined, b'\n')?;
+        self.shape = Shape::Objects;
+        // A line that is cut off does not go on. Without this the next lines would
+        // all be read in search of the end.
+        while let Some(c) = self.peek()? {
+            if !matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                let goes_on = !scan.in_string && may_follow(&self.joined, c);
+                if !goes_on {
+                    push(&mut self.joined, c)?;
+                    self.pos += 1;
+                    return Err(self.unfinished());
+                }
+                return match self.object(limits, scan)? {
+                    Some(record) => Ok(record),
+                    None => Err(Error::InvalidJson),
+                };
+            }
+            push(&mut self.joined, c)?;
+            self.pos += 1;
+        }
+        Err(self.unfinished())
+    }
+
+    /// The next byte, without consuming it.
+    fn peek(&mut self) -> Result<Option<u8>> {
+        while self.pos >= self.len {
+            if self.eof {
+                return Ok(None);
             }
             self.fill()?;
         }
+        Ok(Some(self.chunk[self.pos]))
+    }
+
+    fn skip_space(&mut self) -> Result<Option<u8>> {
+        loop {
+            match self.peek()? {
+                Some(_) => match first_text(self.pending()) {
+                    Some(i) => {
+                        self.pos += i;
+                        return Ok(Some(self.chunk[self.pos]));
+                    }
+                    None => self.pos = self.len,
+                },
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Moves behind the `[` of the list called `at` in the object that comes next.
+    /// Everything before it is skipped without being kept.
+    fn enter(&mut self, at: &[u8]) -> Result<bool> {
+        self.pos += 1;
+        self.outer += 1;
+        let mut c = self.skip_space()?;
+        while c != Some(b'}') {
+            let key = self.key(c)?;
+            let value = self.skip_space()?;
+            match at.strip_prefix(&key[..]) {
+                Some(b"") if value == Some(b'[') => {
+                    self.pos += 1;
+                    return Ok(true);
+                }
+                Some([b'.', inside @ ..]) if value == Some(b'{') => {
+                    if self.enter(inside)? {
+                        return Ok(true);
+                    }
+                }
+                _ => self.skip_value(value)?,
+            }
+            c = self.after_value()?;
+        }
+        self.pos += 1;
+        self.outer -= 1;
         Ok(false)
+    }
+
+    /// Reads a key that starts with `c`, and the colon.
+    fn key(&mut self, c: Option<u8>) -> Result<Vec<u8>> {
+        if c != Some(b'"') {
+            return Err(self.fail("expected a key in double quotes"));
+        }
+        let mut raw = Vec::new();
+        self.string(Some(&mut raw))?;
+        let mut key = Vec::new();
+        if decode_string(&raw, &mut key).is_err() {
+            return Err(self.fail("a string with a wrong \\ escape"));
+        }
+        if self.skip_space()? != Some(b':') {
+            return Err(self.fail("expected : after a key"));
+        }
+        self.pos += 1;
+        Ok(key)
+    }
+
+    /// The next key's quote, or the brace that ends the object.
+    fn after_value(&mut self) -> Result<Option<u8>> {
+        match self.skip_space()? {
+            Some(b',') => {
+                self.pos += 1;
+                match self.skip_space()? {
+                    Some(b'}') => Err(self.fail("a comma before }")),
+                    c => Ok(c),
+                }
+            }
+            Some(b'}') => Ok(Some(b'}')),
+            _ => Err(self.fail("expected a comma or } after a value")),
+        }
+    }
+
+    /// Skips the string that comes next, and copies what is between its quotes.
+    fn string(&mut self, mut copy: Option<&mut Vec<u8>>) -> Result<()> {
+        self.pos += 1;
+        loop {
+            if self.peek()?.is_none() {
+                return Err(self.fail("a string without its closing quote"));
+            }
+            let found = memchr::memchr2(b'"', b'\\', self.pending());
+            let end = found.map_or(self.len, |i| self.pos + i);
+            if let Some(copy) = copy.as_deref_mut() {
+                append(copy, &self.chunk[self.pos..end])?;
+            }
+            self.pos = end;
+            match found {
+                None => {}
+                Some(_) if self.chunk[end] == b'"' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(_) => {
+                    self.pos += 1;
+                    let escaped = self.peek()?;
+                    if let (Some(copy), Some(c)) = (copy.as_deref_mut(), escaped) {
+                        append(copy, &[b'\\', c])?;
+                    }
+                    self.pos += escaped.is_some() as usize;
+                }
+            }
+        }
+    }
+
+    /// Skips the value that starts with `c`.
+    fn skip_value(&mut self, c: Option<u8>) -> Result<()> {
+        match c {
+            Some(b'"') => return self.string(None),
+            Some(b'{' | b'[') => {}
+            Some(b',' | b'}' | b']' | b':') | None => return Err(self.fail("expected a value")),
+            Some(_) => {
+                while self.peek()?.is_some_and(|c| !b",}] \t\r\n".contains(&c)) {
+                    self.pos += 1;
+                }
+                return Ok(());
+            }
+        }
+        let mut depth = 0usize;
+        loop {
+            match self.peek()? {
+                None => return Err(self.fail("an object or a list that does not end")),
+                Some(b'"') => {
+                    self.string(None)?;
+                    continue;
+                }
+                Some(b'{' | b'[') => depth += 1,
+                Some(b'}' | b']') => depth -= 1,
+                Some(_) => {}
+            }
+            self.pos += 1;
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// After the list of [`ChunkReader::find_records`] has ended: the objects
+    /// around it must end too, and nothing may follow. The records of a second
+    /// object would be missing without anyone noticing.
+    fn leave(&mut self) -> Result<()> {
+        while self.outer > 0 {
+            while let Some(b'"') = self.after_value()? {
+                self.key(Some(b'"'))?;
+                let value = self.skip_space()?;
+                self.skip_value(value)?;
+            }
+            if self.peek()? != Some(b'}') {
+                return Err(self.fail("expected a key in double quotes"));
+            }
+            self.pos += 1;
+            self.outer -= 1;
+        }
+        match self.skip_space()? {
+            None => Ok(()),
+            Some(b'{') => Err(Error::SeveralObjects),
+            Some(_) => Err(self.fail("text after the end of the object")),
+        }
+    }
+
+    /// [`ChunkReader::leave`] for a file whose list ends before `list_end`.
+    pub(crate) fn check_after_list(path: &Path, list_end: u64, at: &[u8]) -> Result<()> {
+        let mut reader = Self::open(path, DEFAULT_CHUNK_SIZE)?;
+        reader.find_records(Some(at), &InputLimits::UNLIMITED)?;
+        let Input::File(file) = &mut reader.input else { return Ok(()) };
+        file.seek(io::SeekFrom::Start(list_end))?;
+        (reader.pos, reader.len, reader.eof) = (0, 0, false);
+        reader.leave()
+    }
+
+    /// Counts lines from now on, for [`ChunkReader::mistake`].
+    pub(crate) fn count_lines_read(&mut self) {
+        self.lines = Some(0);
+    }
+
+    fn line_of(&self, pos: usize) -> Option<usize> {
+        self.lines.map(|n| n + 1 + count_newlines(&self.chunk[..pos]))
+    }
+
+    /// The input is wrong at the current position.
+    fn fail(&mut self, what: &'static str) -> Error {
+        self.mistake = self.line_of(self.pos).map(|line| Mistake { line, what });
+        Error::InvalidJson
+    }
+
+    /// `joined` is an object that does not end.
+    fn unfinished(&mut self) -> Error {
+        self.mistake = self.mistake_in(Record::Joined { end: self.joined.len() });
+        Error::InvalidJson
+    }
+
+    /// What was wrong with the input, if reading failed, or else with `record`,
+    /// the last one that was read.
+    pub(crate) fn mistake(&self, record: Option<Record>) -> Option<Mistake> {
+        self.mistake.or_else(|| self.mistake_in(record?))
+    }
+
+    fn mistake_in(&self, record: Record) -> Option<Mistake> {
+        let text = self.get(record);
+        let line = match record {
+            Record::Chunk { start, .. } => self.line_of(start)?,
+            Record::Joined { .. } => {
+                // The end of a line is not part of it.
+                let end = self.pos - (self.pos > 0 && self.chunk[self.pos - 1] == b'\n' && self.shape == Shape::Lines) as usize;
+                self.line_of(end)?.saturating_sub(count_newlines(text)).max(1)
+            }
+        };
+        let (at, what) = match first_text(text) {
+            Some(i) if text[i] != b'{' => (i, "expected an object"),
+            _ => find_mistake(text).unwrap_or((0, "an object that cannot be read")),
+        };
+        Some(Mistake { line: line + count_newlines(&text[..at]), what })
     }
 
     /// What has been read but not consumed.
@@ -265,29 +627,37 @@ impl ChunkReader {
         }
     }
 
-    /// The next `{...}` of a JSON array. `None` at the closing `]`, and an error
-    /// if the input ends without one.
+    /// The next `{...}`. `None` at the closing `]` of a list, and an error if the
+    /// input ends without one.
     pub(crate) fn next_object(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
         self.joined.clear();
-        // What follows the `]` is not read.
-        if self.array_ended {
+        // What follows the `]` of a file that is a list is not read.
+        if self.list_ended {
             return Ok(None);
         }
-        let mut scan = ObjectScan::default();
+        self.object(limits, ObjectScan::default())
+    }
+
+    /// `scan` has seen the start of the object if that is in `joined`.
+    fn object(&mut self, limits: &InputLimits, mut scan: ObjectScan) -> Result<Option<Record>> {
         loop {
             let mut start = self.pos;
             if !scan.started() {
-                let found = memchr::memchr2(b'{', b']', self.pending());
-                if !separates(&self.pending()[..found.unwrap_or(self.len - self.pos)]) {
-                    return Err(Error::InvalidJson);
-                }
-                match found {
-                    None => self.pos = self.len,
-                    Some(i) if self.chunk[start + i] == b']' => {
-                        self.array_ended = true;
+                match next_start(self.pending(), self.shape) {
+                    Err(at) => {
+                        self.pos += at;
+                        return Err(self.fail(if self.shape == Shape::List { "expected an object or ]" } else { "expected an object" }));
+                    }
+                    Ok(None) => self.pos = self.len,
+                    Ok(Some(i)) if self.chunk[start + i] == b']' => {
+                        self.pos = start + i + 1;
+                        self.list_ended = true;
+                        if self.outer > 0 {
+                            self.leave()?;
+                        }
                         return Ok(None);
                     }
-                    Some(i) => {
+                    Ok(Some(i)) => {
                         start += i;
                         self.pos = start + 1;
                         scan.start();
@@ -308,7 +678,11 @@ impl ChunkReader {
                 }
             }
             if self.eof {
-                return Err(Error::InvalidJson);
+                return match self.shape {
+                    _ if scan.started() => Err(self.unfinished()),
+                    Shape::List => Err(self.fail("a list without its closing ]")),
+                    _ => Ok(None),
+                };
             }
             self.fill()?;
         }

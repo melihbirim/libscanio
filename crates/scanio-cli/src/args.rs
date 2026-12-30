@@ -46,6 +46,8 @@ pub struct Args<'a> {
     pub no_header: bool,
     /// By default from the file name, or from the first byte of a pipe.
     pub from: Option<Format>,
+    /// The list inside a JSON object whose elements are the rows.
+    pub at: Option<&'a [u8]>,
     /// The group column and the column to aggregate.
     pub group_by: Option<(&'a [u8], &'a [u8])>,
     pub validate: Option<&'a [u8]>,
@@ -111,6 +113,7 @@ pub fn parse<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<Args
                     _ => return Err(ArgError::UnknownFormat),
                 })
             }
+            b"--at" => a.at = Some(value()?),
             b"--no-header" => a.no_header = true,
             b"--group-by" => group_by = Some(value()?),
             b"--agg" => agg = Some(value()?),
@@ -176,9 +179,10 @@ mod tests {
 
     #[test]
     fn commands() {
-        let a = parse_text("top f.log ms --limit 3 --from json --columns a").unwrap().unwrap();
+        let a = parse_text("top f.log ms --limit 3 --from json --columns a --at x.y").unwrap().unwrap();
         assert_eq!((a.command, a.path, a.column), (Command::Top, &b"f.log"[..], &b"ms"[..]));
         assert_eq!((a.limit, a.from), (Some(3), Some(Format::Ndjson)));
+        assert_eq!(a.at, Some(&b"x.y"[..]));
         assert_eq!(parse_text("freq --not f stats").unwrap().unwrap().column, b"stats");
         assert_eq!(parse_text("stats -").unwrap().unwrap().command, Command::Stats);
         let file = parse_text("./stats --no-header").unwrap().unwrap();

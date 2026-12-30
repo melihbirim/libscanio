@@ -231,13 +231,31 @@ def nested_checks(directory, seed, seconds):
         if r.random() < 0.2:
             records[0] = {"n": 0}
         lines = [json.dumps(x, ensure_ascii=r.random() < 0.5) for x in records]
-        text = "[" + ",".join(lines) + "]" if r.random() < 0.3 else "\n".join(lines)
+        layout = r.choice(["lines", "list", "pretty", "inside"])
+        at = []
+        if layout == "pretty":
+            indent = r.choice([1, 4, "\t"])
+            text = r.choice(["\n", "\r\n", ""]).join(json.dumps(x, indent=indent) for x in records)
+            if len(records) > 1 and "\n" not in json.dumps(records[0], indent=indent):
+                continue
+        elif layout == "inside":
+            whole = {"n": [1, {"x": "]}"}], "é\"": {"list": 1, "other": {}, "items": records, "after": [{}]}, "end": 'a"b'}
+            text = json.dumps(whole, indent=r.choice([None, 2]))
+            at = ["--at", 'é".items']
+        else:
+            text = "[" + ",".join(lines) + "]" if layout == "list" else "\n".join(lines)
         path = directory / "nested.json"
         path.write_bytes(text.encode())
+        kept = [x for x in records if x["n"] == 1]
+        for tail, want in [(["--count"], len(records)), (["--where", "n = 1", "--count"], len(kept))]:
+            got = {run(path, *at, *tail), run("-", *at, *tail, stdin=text.encode())}
+            check(f"nested {seed} {files} {layout} {tail}", got, {(0, f"{want}\n", "")})
+        got = {run(path, *at, "--columns", "n"), run("-", *at, "--columns", "n", stdin=text.encode())}
+        check(f"nested {seed} {files} {layout} rows", got, {(0, "n\n" + "".join(f"{x['n']}\n" for x in records), "")})
         for where, kept in [([], records), (["--where", "n = 1"], [x for x in records if x["n"] == 1])]:
             want = nested_model(records, kept)
-            for source, got in [("file", run("stats", path, *where)), ("pipe", run("stats", "-", *where, stdin=text.encode()))]:
-                check(f"nested {seed} {files} {n} rows {source} {where}", (got[0], parse(got[1])), (0, want))
+            for source, got in [("file", run("stats", path, *at, *where)), ("pipe", run("stats", "-", *at, *where, stdin=text.encode()))]:
+                check(f"nested {seed} {files} {layout} {n} rows {source} {where}", (got[0], parse(got[1])), (0, want))
     return files
 
 
@@ -300,12 +318,74 @@ def fixed_checks(d):
     check("table that fits", run(rows, "--format", "table", "--where", "n < 20")[2], "")
 
 
+def both(d, text, *args):
+    """Runs on a file and on a pipe, which must say the same."""
+    (d / "x.json").write_bytes(text.encode())
+    a = run(args[0], d / "x.json", *args[1:]) if args and args[0] in ("stats", "freq", "top") else run(d / "x.json", *args)
+    b = run(args[0], "-", *args[1:], "--from", "json", stdin=text.encode()) if args and args[0] in ("stats", "freq", "top") else run("-", *args, "--from", "json", stdin=text.encode())
+    a = (a[0], a[1], a[2].replace(str(d / "x.json"), "-"))
+    check(f"file and pipe {text[:60]!r} {args}", a, b)
+    return a
+
+
+def shape_checks(d):
+    pretty = '{\n  "a": 1,\n  "b": {\n    "c": [\n      1,\n      2\n    ]\n  }\n}\n'
+    check("one object", both(d, pretty, "--columns", "a"), (0, "a\n1\n", ""))
+    check("several objects", both(d, pretty * 3 + '{"a":5}\n{"a":6}', "--columns", "a"), (0, "a\n1\n1\n1\n5\n6\n", ""))
+    check("a brace on the next line", both(d, '\n {"a":\n{"b":1}}\n')[1], "a.b\n1\n")
+    check("a comma first", both(d, '{"a":1\n,"b":2}')[1], "a,b\n1,2\n")
+    inside = '{"meta": {"n": 2, "rows": 5},\n "data": {"rows": [\n {"a":1},\n {"a":2}\n ], "x": "]"}\n}\n'
+    check("a list inside", both(d, inside, "--at", "data.rows"), (0, "a\n1\n2\n", ""))
+    check("a limit in a list inside", both(d, inside, "--at", "data.rows", "--limit", 1), (0, "a\n1\n", ""))
+    check("an empty list inside", both(d, '{"r": []}', "--at", "r", "--count"), (0, "0\n", ""))
+    check("a key with a point", both(d, '{"a.b": [{"x":1}]}', "--at", "a.b")[1], "x\n1\n")
+    for at in ["nope", "meta", "meta.n", "data", "meta.rows"]:
+        check(f"no list {at}", both(d, inside, "--at", at),
+              (2, "", f"scanio: cannot open -: UnknownList: --at {at}: the input is not a JSON object with a list of that name\n"))
+    many = "\n".join('{"rows":[{"a":%d}]}' % i for i in range(3))
+    for args in [(), ("--count",), ("--where", "a > 0", "--count"), ("stats",), ("--group-by", "a", "--agg", "a")]:
+        got = both(d, many, *args, "--at", "rows")
+        check(f"--at with several objects {args}", (got[0], "SeveralObjects" in got[2]), (2, True))
+    schema = d / "at_schema.json"
+    schema.write_text('{"a": {"type": "integer", "max": 1}}')
+    check("--at with --validate", json.loads(both(d, inside, "--at", "data.rows", "--validate", schema)[1])["rows_invalid"], 1)
+    big = json.dumps({"rows": [{"a": i, "pad": "x" * 50} for i in range(60_000)], "z": 1}, indent=1)
+    check("--at with --validate on every core", json.loads(both(d, big, "--at", "rows", "--validate", schema)[1])["rows_invalid"], 59_998)
+
+    good = '{"a":1}\n'
+    filler = "".join(json.dumps({"a": i, "pad": "x" * 90}) + "\n" for i in range(20_000))
+    for text, args, line, what in [
+        (good * 2 + '{"a" 1}\n' + good, (), 3, "expected : after a key"),
+        (filler + '{"a":1 "b":2}\n' + filler, ("stats",), 20_001, "expected a comma or } after a value"),
+        (filler + "null\n", ("stats",), 20_001, "expected an object"),
+        ('{"a":1\n' + filler, (), 1, "expected a comma or } after a value"),
+        ('{"a":1,\n' + filler, (), 2, "expected a key in double quotes"),
+        ('{"a":"x\n' + filler, (), 1, "a string without its closing quote on the same line"),
+        ('{\n "a": [1,\n 2\n}\n', (), 3, "expected a comma or ] after a value"),
+        (pretty + '{\n  "a" 1\n}\n', (), 11, "expected : after a key"),
+        ('{\n "a": 1\n', (), 2, "an object without its closing }"),
+        ("[\n" + good + ",\n1]", ("stats",), 4, "expected an object or ]"),
+        ("[\n" + good, ("stats",), 3, "a list without its closing ]"),
+        ("[" + filler.replace("}\n", "},\n") + '{"a"}\n]', ("stats",), 20_001, "expected : after a key"),
+        ('{"x":\n1 "r":[]}', ("--at", "r"), 2, "expected a comma or } after a value"),
+        ('{"r":[\n{"a":1}]\n "x":1}', ("--at", "r"), 3, "expected a comma or } after a value"),
+        ('{"r":[\n{"a":1}]}\nx', ("stats", "--at", "r"), 3, "text after the end of the object"),
+    ]:
+        code, _, err = both(d, text, *args)
+        check(f"mistake {text[:40]!r} {args}", (code, err.partition("InvalidJson: ")[2]), (1, f"line {line}: {what}\n"))
+    schema.write_text('{"a": {}}')
+    check("a mistake with --validate", both(d, filler + '{"a" 1}', "--validate", schema)[2],
+          "scanio: validate failed: InvalidJson: line 20001: expected : after a key\n")
+
+
 def live_check():
     """A row is shown when it arrives, not when the pipe ends."""
     for first, second, want in [
         ("a,b\n1,2\n", "3,4\n", ["a,b", "1,2", "3,4"]),
         ('{"a":1}\n', '{"a":2}\n', ["a", "1", "2"]),
         ('[{"a":1}', ',{"a":2}]', ["a", "1", "2"]),
+        ('[{"a":1},\n', '{"a":2}]', ["a", "1", "2"]),
+        ('{\n"a":1\n}\n', '{\n"a":2\n}\n', ["a", "1", "2"]),
     ]:
         p = subprocess.Popen([SCANIO, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         killer = threading.Timer(20, p.kill)
@@ -378,6 +458,7 @@ if __name__ == "__main__":
     seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 15
     with tempfile.TemporaryDirectory() as directory:
         fixed_checks(Path(directory))
+        shape_checks(Path(directory))
         live_check()
         terminal_check(Path(directory))
         files = random_checks(Path(directory), seed, seconds) + nested_checks(Path(directory), seed, seconds)

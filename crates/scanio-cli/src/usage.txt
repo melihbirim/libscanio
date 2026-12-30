@@ -14,6 +14,8 @@ usage: scanio <file> [options]                rows
   --columns <a,b,c>   only these columns, in this order
   --limit <n>         stop after n rows
   --count             print just the number of matching rows
+  --at <list>         the rows are in this list inside the JSON object, such as
+                      items or data.items
   --from <fmt>        read the file as csv or ndjson, whatever its name is
   --format <fmt>      write csv, ndjson or table. By default a table in a
                       terminal, with 20 rows unless --limit says otherwise,
