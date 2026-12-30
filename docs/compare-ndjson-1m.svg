@@ -8,101 +8,101 @@ text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#191919}
 </style>
 <rect class="bg" width="880" height="702" rx="6"/>
 <text class="title" x="24" y="34">1M rows, 1.4 GB NDJSON: time per query, shorter is better</text>
-<text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Same answers. Not drawn: pandas, 27 to 36 s.</text>
+<text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Same answers. Not drawn: pandas, 25 to 32 s.</text>
 <text class="head" x="24.0" y="88">count of all rows</text>
 <text class="head" x="90.0" y="112" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 101h17.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-17.1z"/>
-<text x="125.1" y="112">0.071 s</text>
+<path class="us" d="M98.0 101h17.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-17.8z"/>
+<text x="125.8" y="112">0.073 s</text>
 <text class="soft" x="90.0" y="136" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 125h104.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-104.0z"/>
-<text x="212.0" y="136">0.363 s</text>
+<path class="other" d="M98.0 125h92.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-92.3z"/>
+<text x="200.3" y="136">0.323 s</text>
 <text class="soft" x="90.0" y="160" text-anchor="end">Polars</text>
-<path class="other" d="M98.0 149h139.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-139.4z"/>
-<text x="247.4" y="160">0.482 s</text>
+<path class="other" d="M98.0 149h133.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-133.5z"/>
+<text x="241.5" y="160">0.461 s</text>
 <text class="soft" x="90.0" y="184" text-anchor="end">PyArrow</text>
 <path class="other" d="M98.0 173h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="364.0" y="184">0.874 s</text>
+<text x="364.0" y="184">0.872 s</text>
 <path class="base" d="M98.0 96v96"/>
 <text class="head" x="460.0" y="88">count where rate_code_id = 6</text>
 <text class="head" x="526.0" y="112" text-anchor="end">libscanio</text>
-<path class="us" d="M534.0 101h74.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-74.6z"/>
-<text x="618.6" y="112">0.342 s</text>
+<path class="us" d="M534.0 101h78.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-78.0z"/>
+<text x="622.0" y="112">0.358 s</text>
 <text class="soft" x="526.0" y="136" text-anchor="end">DuckDB</text>
-<path class="other" d="M534.0 125h106.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-106.9z"/>
-<text x="650.9" y="136">0.483 s</text>
+<path class="other" d="M534.0 125h92.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-92.9z"/>
+<text x="636.9" y="136">0.423 s</text>
 <text class="soft" x="526.0" y="160" text-anchor="end">Polars</text>
 <path class="other" d="M534.0 149h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
 <text x="800.0" y="160">1.1 s</text>
 <text class="soft" x="526.0" y="184" text-anchor="end">PyArrow</text>
-<path class="other" d="M534.0 173h188.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-188.9z"/>
-<text x="732.9" y="184">0.840 s</text>
+<path class="other" d="M534.0 173h188.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-188.2z"/>
+<text x="732.2" y="184">0.839 s</text>
 <path class="base" d="M534.0 96v96"/>
 <text class="head" x="24.0" y="236">count where trip_distance &gt; 5</text>
 <text class="head" x="90.0" y="260" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 249h80.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-80.3z"/>
-<text x="188.3" y="260">0.353 s</text>
+<path class="us" d="M98.0 249h86.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-86.0z"/>
+<text x="194.0" y="260">0.393 s</text>
 <text class="soft" x="90.0" y="284" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 273h99.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-99.1z"/>
-<text x="207.1" y="284">0.432 s</text>
+<path class="other" d="M98.0 273h98.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-98.2z"/>
+<text x="206.2" y="284">0.446 s</text>
 <text class="soft" x="90.0" y="308" text-anchor="end">Polars</text>
 <path class="other" d="M98.0 297h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
 <text x="364.0" y="308">1.1 s</text>
 <text class="soft" x="90.0" y="332" text-anchor="end">PyArrow</text>
-<path class="other" d="M98.0 321h201.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-201.6z"/>
-<text x="309.6" y="332">0.861 s</text>
+<path class="other" d="M98.0 321h194.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-194.6z"/>
+<text x="302.6" y="332">0.867 s</text>
 <path class="base" d="M98.0 244v96"/>
 <text class="head" x="460.0" y="236">all columns where rate_code_id = 6</text>
 <text class="head" x="526.0" y="260" text-anchor="end">libscanio</text>
-<path class="us" d="M534.0 249h43.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-43.5z"/>
-<text x="587.5" y="260">0.359 s</text>
+<path class="us" d="M534.0 249h40.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-40.3z"/>
+<text x="584.3" y="260">0.334 s</text>
 <text class="soft" x="526.0" y="284" text-anchor="end">DuckDB</text>
-<path class="other" d="M534.0 273h105.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-105.2z"/>
-<text x="649.2" y="284">0.826 s</text>
+<path class="other" d="M534.0 273h121.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-121.4z"/>
+<text x="665.4" y="284">0.946 s</text>
 <text class="soft" x="526.0" y="308" text-anchor="end">Polars</text>
-<path class="other" d="M534.0 297h213.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-213.8z"/>
-<text x="757.8" y="308">1.6 s</text>
+<path class="other" d="M534.0 297h218.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-218.7z"/>
+<text x="762.7" y="308">1.7 s</text>
 <text class="soft" x="526.0" y="332" text-anchor="end">PyArrow</text>
 <path class="other" d="M534.0 321h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
 <text x="800.0" y="332">2.0 s</text>
 <path class="base" d="M534.0 244v96"/>
 <text class="head" x="24.0" y="384">2 columns where trip_distance &gt; 5</text>
 <text class="head" x="90.0" y="408" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 397h34.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-34.5z"/>
-<text x="142.5" y="408">0.185 s</text>
+<path class="us" d="M98.0 397h71.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-71.6z"/>
+<text x="179.6" y="408">0.385 s</text>
 <text class="soft" x="90.0" y="432" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 421h106.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-106.4z"/>
-<text x="214.4" y="432">0.530 s</text>
+<path class="other" d="M98.0 421h97.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-97.9z"/>
+<text x="205.9" y="432">0.519 s</text>
 <text class="soft" x="90.0" y="456" text-anchor="end">Polars</text>
 <path class="other" d="M98.0 445h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="364.0" y="456">1.2 s</text>
+<text x="364.0" y="456">1.3 s</text>
 <text class="soft" x="90.0" y="480" text-anchor="end">PyArrow</text>
-<path class="other" d="M98.0 469h196.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-196.2z"/>
-<text x="304.2" y="480">0.961 s</text>
+<path class="other" d="M98.0 469h186.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-186.1z"/>
+<text x="294.1" y="480">0.968 s</text>
 <path class="base" d="M98.0 392v96"/>
 <text class="head" x="460.0" y="384">sum(total_amount) by passenger_count</text>
 <text class="head" x="526.0" y="408" text-anchor="end">libscanio</text>
-<path class="us" d="M534.0 397h83.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-83.9z"/>
-<text x="627.9" y="408">0.364 s</text>
+<path class="us" d="M534.0 397h84.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-84.7z"/>
+<text x="628.7" y="408">0.408 s</text>
 <text class="soft" x="526.0" y="432" text-anchor="end">DuckDB</text>
-<path class="other" d="M534.0 421h110.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-110.7z"/>
-<text x="654.7" y="432">0.475 s</text>
+<path class="other" d="M534.0 421h113.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-113.2z"/>
+<text x="657.2" y="432">0.539 s</text>
 <text class="soft" x="526.0" y="456" text-anchor="end">Polars</text>
 <path class="other" d="M534.0 445h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="800.0" y="456">1.1 s</text>
+<text x="800.0" y="456">1.2 s</text>
 <text class="soft" x="526.0" y="480" text-anchor="end">PyArrow</text>
-<path class="other" d="M534.0 469h214.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-214.7z"/>
-<text x="758.7" y="480">0.906 s</text>
+<path class="other" d="M534.0 469h204.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-204.9z"/>
+<text x="748.9" y="480">0.961 s</text>
 <path class="base" d="M534.0 392v96"/>
 <text class="head" x="24.0" y="532">top 10 rows by total_amount</text>
 <text class="head" x="90.0" y="556" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 545h32.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-32.3z"/>
-<text x="140.3" y="556">0.343 s</text>
+<path class="us" d="M98.0 545h39.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-39.1z"/>
+<text x="147.1" y="556">0.411 s</text>
 <text class="soft" x="90.0" y="580" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 569h92.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-92.5z"/>
-<text x="200.5" y="580">0.913 s</text>
+<path class="other" d="M98.0 569h99.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-99.6z"/>
+<text x="207.6" y="580">0.989 s</text>
 <text class="soft" x="90.0" y="604" text-anchor="end">Polars</text>
-<path class="other" d="M98.0 593h177.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-177.7z"/>
-<text x="285.7" y="604">1.7 s</text>
+<path class="other" d="M98.0 593h173.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-173.0z"/>
+<text x="281.0" y="604">1.7 s</text>
 <text class="soft" x="90.0" y="628" text-anchor="end">PyArrow</text>
 <path class="other" d="M98.0 617h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
 <text x="364.0" y="628">2.5 s</text>
@@ -112,13 +112,13 @@ text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#191919}
 <path class="us" d="M534.0 545h6.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-6.4z"/>
 <text x="550.4" y="556">59 MB</text>
 <text class="soft" x="526.0" y="580" text-anchor="end">DuckDB</text>
-<path class="other" d="M534.0 569h36.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-36.0z"/>
-<text x="580.0" y="580">226 MB</text>
+<path class="other" d="M534.0 569h44.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-44.4z"/>
+<text x="588.4" y="580">274 MB</text>
 <text class="soft" x="526.0" y="604" text-anchor="end">Polars</text>
 <path class="other" d="M534.0 593h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="800.0" y="604">1,470 MB</text>
+<text x="800.0" y="604">1,472 MB</text>
 <text class="soft" x="526.0" y="628" text-anchor="end">PyArrow</text>
-<path class="other" d="M534.0 617h50.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-50.3z"/>
-<text x="594.3" y="628">307 MB</text>
+<path class="other" d="M534.0 617h51.6q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-51.6z"/>
+<text x="595.6" y="628">315 MB</text>
 <path class="base" d="M534.0 540v96"/>
 <text class="soft" x="24" y="686">1367 MB, 4 cores, Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2</text></svg>

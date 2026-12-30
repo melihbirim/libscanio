@@ -56,28 +56,29 @@ it returns, which is what the two-column query shows.
 
 ## Same NDJSON, 1M rows, 1.4 GB
 
-The same rows with every value as text, one object per line.
+The same rows with every value as text, one object per line. Measured on a 2.10 GHz
+Xeon with 4 cores, after `libscanio` began to check every record to its end.
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
 | average place | 1.0 | 2.0 | 3.6 | 3.4 | 5.0 |
-| peak memory | 25–59 MB | 192–226 MB | 1,382–1,470 MB | 223–307 MB | 11,904–11,907 MB |
+| peak memory | 25–59 MB | 193–274 MB | 1,383–1,472 MB | 222–315 MB | 11,903–11,907 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.071 s** | 0.363 s | 0.482 s | 0.874 s | 36.2 s | 1st |
-| count where rate_code_id = 6 | **0.342 s** | 0.483 s | 1.1 s | 0.840 s | 26.8 s | 1st |
-| count where trip_distance > 5 | **0.353 s** | 0.432 s | 1.1 s | 0.861 s | 27.3 s | 1st |
-| all columns where rate_code_id = 6 | **0.359 s** | 0.826 s | 1.6 s | 2.0 s | 27.2 s | 1st |
-| 2 columns where trip_distance > 5 | **0.185 s** | 0.530 s | 1.2 s | 0.961 s | 27.1 s | 1st |
-| sum(total_amount) by passenger_count | **0.364 s** | 0.475 s | 1.1 s | 0.906 s | 30.4 s | 1st |
-| top 10 rows by total_amount | **0.343 s** | 0.913 s | 1.7 s | 2.5 s | 27.0 s | 1st |
+| count of all rows | **0.073 s** | 0.323 s | 0.461 s | 0.872 s | 28.2 s | 1st |
+| count where rate_code_id = 6 | **0.358 s** | 0.423 s | 1.1 s | 0.839 s | 27.6 s | 1st |
+| count where trip_distance > 5 | **0.393 s** | 0.446 s | 1.1 s | 0.867 s | 31.5 s | 1st |
+| all columns where rate_code_id = 6 | **0.334 s** | 0.946 s | 1.7 s | 2.0 s | 31.8 s | 1st |
+| 2 columns where trip_distance > 5 | **0.385 s** | 0.519 s | 1.3 s | 0.968 s | 32.0 s | 1st |
+| sum(total_amount) by passenger_count | **0.408 s** | 0.539 s | 1.2 s | 0.961 s | 28.4 s | 1st |
+| top 10 rows by total_amount | **0.411 s** | 0.989 s | 1.7 s | 2.5 s | 25.1 s | 1st |
 
 ![1M rows as NDJSON: time per query and memory](compare-ndjson-1m.svg)
 
 pandas is left out of this chart: next to its bars all others look the same. It
-was measured on its own right after the others, not in turns with them.
+was measured on its own right after the others, once, not in turns with them.
 
 ## In the terminal: jq, qsv and DuckDB
 
@@ -106,13 +107,13 @@ NDJSON, 1.4 GB:
 
 | question | scanio | jq | DuckDB |
 |---|---|---|---|
-| count rows | **0.071 s** | 16.0 s | 0.637 s |
-| first 10 rows | **0.004 s** | 0.006 s | 0.305 s |
-| count where total_amount > 50 | **0.283 s** | 17.2 s | 0.718 s |
-| 2 columns where cab_type = green | **0.608 s** | 17.8 s | 0.682 s |
-| how often each pickup_ntaname occurs | **0.305 s** | 20.9 s | 0.711 s |
-| average total_amount by cab_type | **0.361 s** | 18.8 s | 0.711 s |
-| statistics of all 51 columns | **1.2 s** | – | 1.6 s |
+| count rows | **0.056 s** | 16.0 s | 0.588 s |
+| first 10 rows | **0.003 s** | 0.006 s | 0.271 s |
+| count where total_amount > 50 | **0.246 s** | 17.2 s | 0.616 s |
+| 2 columns where cab_type = green | 0.942 s | 17.8 s | **0.749 s** |
+| how often each pickup_ntaname occurs | **0.296 s** | 20.9 s | 0.636 s |
+| average total_amount by cab_type | **0.297 s** | 18.8 s | 0.704 s |
+| statistics of all 51 columns | **1.1 s** | – | 1.6 s |
 
 Peak memory was below 35 MB for `scanio` and jq, and 80–353 MB for DuckDB. qsv
 was below 35 MB too, except for the text search with an index (1 GB).
