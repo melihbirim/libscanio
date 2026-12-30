@@ -8,6 +8,7 @@ use memchr::memchr;
 
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
+use crate::memory::{append, zeroed};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -95,7 +96,7 @@ impl ChunkReader {
         if file.metadata()?.len() == 0 {
             return Err(Error::EmptyFile);
         }
-        Ok(Self::new(Input::File(file), chunk_size))
+        Self::new(Input::File(file), chunk_size)
     }
 
     pub(crate) fn from_bytes(bytes: Vec<u8>, chunk_size: usize) -> Result<ChunkReader> {
@@ -105,11 +106,11 @@ impl ChunkReader {
         if bytes.is_empty() {
             return Err(Error::EmptyFile);
         }
-        Ok(Self::new(Input::Bytes(Cursor::new(bytes)), chunk_size))
+        Self::new(Input::Bytes(Cursor::new(bytes)), chunk_size)
     }
 
-    fn new(input: Input, chunk_size: usize) -> ChunkReader {
-        ChunkReader { input, chunk: vec![0; chunk_size], len: 0, pos: 0, eof: false, joined: Vec::new() }
+    fn new(input: Input, chunk_size: usize) -> Result<ChunkReader> {
+        Ok(ChunkReader { input, chunk: zeroed(chunk_size)?, len: 0, pos: 0, eof: false, joined: Vec::new() })
     }
 
     pub(crate) fn fill(&mut self) -> Result<()> {
@@ -158,10 +159,10 @@ impl ChunkReader {
                     if self.joined.is_empty() {
                         return Ok(Some(Record::Chunk { start, end: start + without_cr(part) }));
                     }
-                    self.joined.extend_from_slice(part);
+                    append(&mut self.joined, part)?;
                     return Ok(Some(Record::Joined { end: without_cr(&self.joined) }));
                 }
-                self.joined.extend_from_slice(part);
+                append(&mut self.joined, part)?;
                 self.pos = self.len;
             }
             if self.eof {
@@ -202,7 +203,7 @@ impl ChunkReader {
                 if end.is_some() && self.joined.is_empty() {
                     return Ok(Some(Record::Chunk { start, end: self.pos }));
                 }
-                self.joined.extend_from_slice(part);
+                append(&mut self.joined, part)?;
                 if end.is_some() {
                     return Ok(Some(Record::Joined { end: self.joined.len() }));
                 }

@@ -253,7 +253,7 @@ fn every_number_of_threads_gives_the_same_result() {
         let report = |threads: usize, max_errors: usize| {
             let mut v = Validator::open(&file, SCHEMA).unwrap().with_threads(threads);
             let mut out = Vec::new();
-            v.report(max_errors)?.write_json(&mut out);
+            v.report(max_errors)?.write_json(&mut out)?;
             assert!(!v.advance().unwrap() && v.report(1).is_err());
             Ok::<_, Error>(out)
         };

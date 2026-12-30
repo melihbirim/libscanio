@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use memchr::{memchr, memchr2};
 
 use crate::error::{Error, Result};
+use crate::memory::reserve;
 use crate::number::parse_unsigned;
 use crate::row::{Row, Span};
 
@@ -21,6 +22,11 @@ const MAX_DEPTH: usize = 1024;
 /// An object under a longer key path stays one column, so that a huge key is
 /// not copied into the name of every column below it.
 const MAX_PREFIX: usize = 4096;
+
+/// Everything that is wrong with a record has this one name.
+fn invalid(e: Error) -> Error {
+    if e == Error::OutOfMemory { e } else { Error::InvalidJson }
+}
 
 /// What the first record has under a key.
 enum Child {
@@ -72,7 +78,7 @@ pub(crate) struct JsonHeader {
 
 impl JsonHeader {
     pub(crate) fn from_object(line: &[u8]) -> Result<JsonHeader> {
-        Self::parse(line).map_err(|_| Error::InvalidJson)
+        Self::parse(line).map_err(invalid)
     }
 
     pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
@@ -181,11 +187,13 @@ impl JsonFields {
     #[inline]
     pub(crate) fn read(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
         let known = want.min(header.first);
+        self.spans.clear();
+        reserve(&mut self.spans, header.names.len())?;
         if !self.read_in_order(line, header, known) {
-            self.read_any(line, header, known).map_err(|_| Error::InvalidJson)?;
+            self.read_any(line, header, known).map_err(invalid)?;
         }
         if want > known {
-            self.read_extra(line, header).map_err(|_| Error::InvalidJson)?;
+            self.read_extra(line, header).map_err(invalid)?;
         }
         Ok(())
     }
@@ -546,6 +554,8 @@ fn decode_string(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let digits = raw.get(at..at + 4).ok_or(Error::InvalidUnicodeEscape)?;
         parse_unsigned(digits, 16, 0xffff).map(|v| v as u32).ok_or(Error::InvalidUnicodeEscape)
     };
+    // An escape is never shorter than what it stands for.
+    reserve(out, raw.len())?;
     let mut i = 0;
     while let Some(n) = memchr(b'\\', &raw[i..]) {
         out.extend_from_slice(&raw[i..i + n]);

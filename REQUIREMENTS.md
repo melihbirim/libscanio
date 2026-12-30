@@ -66,7 +66,7 @@ Correctness first, then speed.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
 - `GROUP BY` without a filter works on JSON. Zig read the JSON as CSV and returned wrong groups.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.
-- Running out of memory ends the process. Zig returned an `OutOfMemory` error.
+- Running out of memory is an `OutOfMemory` error, as in Zig, wherever the size depends on the data. A small allocation that fails still ends the process, and so does Linux itself when it has promised more memory than there is.
 
 ## Open questions
 

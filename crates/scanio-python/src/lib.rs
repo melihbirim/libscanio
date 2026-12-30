@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::{ptr, slice};
 
 use scanio_core as core;
+use scanio_core::memory;
 use scanio_core::{
     parallel, path_from_bytes, Aggregate, Error, ErrorKind, Format, Groups, Json, Op, Predicate, Query, QueryOptions,
     Result, RowError, Validator,
@@ -104,8 +105,8 @@ pub unsafe extern "C" fn scanio_python_validate(
         let (input, schema) = (bytes(input, input_len), bytes(schema, schema_len));
         v = Some(match format {
             0 => Validator::open(path_from_bytes(input)?, schema)?,
-            1 => Validator::from_bytes(input, Format::Csv, schema)?,
-            _ => Validator::from_bytes(input, Format::Ndjson, schema)?,
+            1 => Validator::from_bytes(memory::copy(input)?, Format::Csv, schema)?,
+            _ => Validator::from_bytes(memory::copy(input)?, Format::Ndjson, schema)?,
         });
         Ok(0)
     });
@@ -128,14 +129,15 @@ pub unsafe extern "C" fn scanio_python_validate(
                 if interrupted {
                     break;
                 }
-                let fields: Vec<Slice> = invalid.row.iter().map(Slice::from).collect();
+                let mut fields = memory::with_room(invalid.row.len())?;
+                fields.extend(invalid.row.iter().map(Slice::from));
                 let errors = invalid.errors.iter().map(|e| InvalidValue {
                     column: e.column.unwrap_or(usize::MAX),
                     name: e.column_name(&header).into(),
                     rule: e.kind.name().as_bytes().into(),
                     value: invalid.value(e).into(),
                 });
-                let errors: Vec<InvalidValue> = errors.collect();
+                let errors = memory::collect(errors)?;
                 interrupted = emit(context, fields.as_ptr(), fields.len(), errors.as_ptr(), errors.len()) != 0;
             }
             Ok(!interrupted && (full != 0 || run.rows_invalid == 0))
@@ -195,8 +197,9 @@ impl Emitter {
         Emitter { context, emit, fields: Vec::new() }
     }
 
-    fn send<'a>(&mut self, fields: impl Iterator<Item = &'a [u8]>, errors: &[Failure], number: u64, key: f64, kind: c_int) -> Result<()> {
+    fn send<'a>(&mut self, fields: impl ExactSizeIterator<Item = &'a [u8]>, errors: &[Failure], number: u64, key: f64, kind: c_int) -> Result<()> {
         self.fields.clear();
+        memory::reserve(&mut self.fields, fields.len())?;
         self.fields.extend(fields.map(Slice::from));
         let failed = (self.emit)(
             self.context,
@@ -543,8 +546,7 @@ pub unsafe extern "C" fn py_validator_next(v: *mut Validator, max_rows: usize, t
                 return Ok(0);
             }
             let (row, number) = (v.row(), v.row_number());
-            let errors: Vec<Failure> =
-                v.errors().iter().map(|e| Failure::new(number, e, v.header(), e.value(row))).collect();
+            let errors = memory::collect(v.errors().iter().map(|e| Failure::new(number, e, v.header(), e.value(row))))?;
             out.send(row.iter(), &errors, number, 0.0, VALIDATED_ROW)?;
             size += (i > 0) as usize + r#"{"number":,"values":}"#.len() + digits(number) + fields_size(row.iter());
             if !errors.is_empty() {
@@ -582,8 +584,7 @@ pub unsafe extern "C" fn py_validator_report(v: *mut Validator, max_errors: usiz
             truncated: r.truncated() as c_int,
             counts: r.counts,
         });
-        let errors: Vec<Failure> =
-            r.errors.iter().map(|e| Failure::new(e.row, &e.error, &r.header, &e.value)).collect();
+        let errors = memory::collect(r.errors.iter().map(|e| Failure::new(e.row, &e.error, &r.header, &e.value)))?;
         Emitter::new(context, emit).send([].into_iter(), &errors, 0, 0.0, ERRORS)?;
         Ok(0)
     })

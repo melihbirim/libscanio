@@ -55,6 +55,7 @@ errors! {
     InvalidBatchSize,
     ValidatorAlreadyStarted,
     CallbackFailed,
+    OutOfMemory,
     // Operating system
     FileNotFound,
     AccessDenied,

@@ -810,5 +810,35 @@ with tempfile.TemporaryDirectory() as directory:
             check(f'late rule {suffix}: a typo in {name} is named', message.endswith("UnknownColumn: 'user.mial'") or message, True)
         check(f'late rule {suffix}: a typo leaves no files', (os.path.exists(good), os.path.exists(bad)), (False, False))
 
+# Out of memory is an exception, and the process goes on. Only Linux enforces
+# this limit.
+if sys.platform == 'linux':
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, 'big.csv')
+        with open(path, 'w') as f:
+            f.write('k,v\n')
+            f.writelines(f'key-{i:040},{i}\n' for i in range(400_000))
+        code = """if True:
+            import resource, sys
+            sys.path.insert(0, sys.argv[1])
+            import libscanio as s
+            path = sys.argv[2]
+            s.count(path)
+            used = int(open('/proc/self/statm').read().split()[0]) * resource.getpagesize()
+            resource.setrlimit(resource.RLIMIT_AS, (used + (24 << 20), -1))
+            for f in (lambda: s.scan_array(path), lambda: s.order_by(path, 'v'), lambda: s.topk(path, 'v', 10 ** 6),
+                      lambda: s.group_by(path, 'k', 'v')):
+                try:
+                    f()
+                    print('no error')
+                except MemoryError:
+                    print('MemoryError')
+            print(s.count(path))
+        """
+        root = str(Path(libscanio.__file__).parent.parent)
+        done = subprocess.run([sys.executable, '-c', code, root, path], capture_output=True, text=True)
+        check('out of memory', (done.stdout.split('\n'), done.returncode), (['MemoryError'] * 4 + ['400000', ''], 0))
+
 print(f"\n{passed}/{total} Python binding tests passed")
 sys.exit(0 if passed == total else 1)

@@ -12,6 +12,7 @@ mod import;
 mod json;
 mod json_value;
 mod limits;
+pub mod memory;
 mod ndjson;
 mod number;
 mod order;
