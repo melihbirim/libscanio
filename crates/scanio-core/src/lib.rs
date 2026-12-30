@@ -36,7 +36,7 @@ pub use query::{matches, Format, Op, Predicate, Query, QueryOptions};
 pub use reader::DEFAULT_CHUNK_SIZE;
 pub use row::{OwnedRow, Row};
 pub use scanner::{Scanner, ScannerOptions};
-pub use validate::{ErrorKind, Report, ReportedError, RowError, Validator};
+pub use validate::{CheckOptions, Checked, ErrorKind, InvalidRow, Report, ReportedError, RowError, Validator};
 pub use where_clause::{describe_error, last_column, parse_where, ColumnNames};
 
 /// A path from the bytes a C, Python or Node.js caller passed. Any bytes on

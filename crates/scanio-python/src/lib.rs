@@ -107,34 +107,35 @@ pub unsafe extern "C" fn scanio_python_validate(
             _ => Validator::from_bytes(input, Format::Ndjson, schema)?,
         };
         v.check_header_utf8()?;
-        let mut fields: Vec<Slice> = Vec::new();
-        while v.advance_utf8()? {
+        let header = v.header().to_vec();
+        let mut interrupted = false;
+        let options = core::CheckOptions {
+            keep_errors: if full == 0 { 0 } else { usize::MAX },
+            utf8: true,
+            stop_at_invalid: full == 0,
+            ..Default::default()
+        };
+        v.check_all(options, |run| {
             // Lets Python handle Ctrl-C.
-            if v.row_number() % 1024 == 0 && poll(context) != 0 {
-                return Ok(-2);
-            }
-            if v.errors().is_empty() {
-                continue;
-            }
-            if full == 0 {
-                return Ok(0);
-            }
-            let row = v.row();
-            fields.clear();
-            fields.extend(row.iter().map(Slice::from));
-            let errors: Vec<InvalidValue> = v
-                .errors()
-                .iter()
-                .map(|e| InvalidValue {
+            interrupted = poll(context) != 0;
+            for invalid in &run.invalid {
+                if interrupted {
+                    break;
+                }
+                let fields: Vec<Slice> = invalid.row.iter().map(Slice::from).collect();
+                let errors = invalid.errors.iter().map(|e| InvalidValue {
                     column: e.column.unwrap_or(usize::MAX),
-                    name: e.column_name(v.header()).into(),
+                    name: e.column_name(&header).into(),
                     rule: e.kind.name().as_bytes().into(),
-                    value: e.value(row).into(),
-                })
-                .collect();
-            if emit(context, fields.as_ptr(), fields.len(), errors.as_ptr(), errors.len()) != 0 {
-                return Ok(-2);
+                    value: invalid.value(e).into(),
+                });
+                let errors: Vec<InvalidValue> = errors.collect();
+                interrupted = emit(context, fields.as_ptr(), fields.len(), errors.as_ptr(), errors.len()) != 0;
             }
+            Ok(!interrupted && (full != 0 || run.rows_invalid == 0))
+        })?;
+        if interrupted {
+            return Ok(-2);
         }
         Ok((v.rows_invalid() == 0) as c_int)
     })

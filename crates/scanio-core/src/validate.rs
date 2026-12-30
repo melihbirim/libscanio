@@ -1,14 +1,16 @@
 //! Checking every row against a schema.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::import::write_csv_row;
 use crate::json::trim;
 use crate::json_value::{write_integer, write_json_string, write_json_strings, Json};
 use crate::number::parse_numeric;
+use crate::parallel;
 use crate::query::{Format, Query, QueryOptions};
-use crate::row::Row;
+use crate::row::{OwnedRow, Row};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ColumnType {
@@ -294,18 +296,123 @@ fn datetime(t: &[u8]) -> Option<()> {
     }
 }
 
+/// The rules, and the columns they are about.
+pub(crate) struct Checker {
+    n_columns: usize,
+    rules: Vec<Rule>,
+}
+
+impl Checker {
+    /// Replaces `errors` by what is wrong with `row`.
+    #[inline]
+    fn check(&self, row: Row<'_>, errors: &mut Vec<RowError>) {
+        errors.clear();
+        if row.len() < self.n_columns {
+            errors.push(RowError { column: None, kind: ErrorKind::TooFewFields });
+        } else if row.len() > self.n_columns {
+            errors.push(RowError { column: None, kind: ErrorKind::TooManyFields });
+        }
+        for rule in &self.rules {
+            if let Some(value) = row.get(rule.column) {
+                rule.check(value, |kind| errors.push(RowError { column: Some(rule.column), kind }));
+            }
+        }
+    }
+
+    /// Checks `row` and adds it to `out`. `errors` is a buffer.
+    #[inline]
+    pub(crate) fn add(&self, out: &mut Checked, errors: &mut Vec<RowError>, row: Row<'_>, options: CheckOptions) -> Result<()> {
+        self.check(row, errors);
+        if options.utf8 && !row.parts().0.is_ascii() && row.iter().any(|f| std::str::from_utf8(f).is_err()) {
+            return Err(Error::InvalidUtf8);
+        }
+        out.rows += 1;
+        if errors.is_empty() {
+            if options.valid_as_csv {
+                write_csv_row(&mut out.valid, row.iter());
+            }
+            return Ok(());
+        }
+        out.rows_invalid += 1;
+        out.errors_total += errors.len() as u64;
+        for e in errors.iter() {
+            out.counts[e.kind as usize] += 1;
+        }
+        if out.errors_kept < options.keep_errors {
+            out.errors_kept += errors.len();
+            let row = row.to_owned_row();
+            out.kept_bytes += row.bytes();
+            out.invalid.push(InvalidRow { number: out.rows, row, errors: errors.clone() });
+        }
+        Ok(())
+    }
+}
+
+/// What to find out about the rows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckOptions {
+    /// Keep invalid rows until they have this many errors.
+    pub keep_errors: usize,
+    /// Write the valid rows to [`Checked::valid`].
+    pub valid_as_csv: bool,
+    /// A value that is not UTF-8 is an error.
+    pub utf8: bool,
+    /// Nothing after the first invalid row is of interest, nor is that row.
+    pub stop_at_invalid: bool,
+}
+
+/// An invalid row and what is wrong with it.
+#[derive(Clone, Debug)]
+pub struct InvalidRow {
+    /// Counts from one after the header.
+    pub number: u64,
+    pub row: OwnedRow,
+    pub errors: Vec<RowError>,
+}
+
+impl InvalidRow {
+    pub fn value(&self, e: &RowError) -> &[u8] {
+        e.column.and_then(|c| self.row.get(c)).unwrap_or_default()
+    }
+
+    /// Appends the errors as JSON.
+    pub fn write_errors(&self, out: &mut Vec<u8>, header: &[Vec<u8>]) {
+        write_list(out, &self.errors, |out, e| write_error(out, self.number, e, header, self.value(e)));
+    }
+}
+
+/// A run of rows that have been checked.
+#[derive(Clone, Debug, Default)]
+pub struct Checked {
+    pub rows: u64,
+    pub rows_invalid: u64,
+    pub errors_total: u64,
+    /// By kind, in the order of [`ErrorKind::ALL`].
+    pub counts: [u64; ErrorKind::ALL.len()],
+    pub invalid: Vec<InvalidRow>,
+    pub valid: Vec<u8>,
+    pub(crate) errors_kept: usize,
+    pub(crate) kept_bytes: usize,
+}
+
 /// Reads rows and checks each one.
 pub struct Validator {
     query: Query,
-    rules: Vec<Rule>,
+    checker: Checker,
     errors: Vec<RowError>,
     rows_valid: u64,
     rows_invalid: u64,
+    /// Where the rows come from, if other threads can read them too.
+    path: Option<PathBuf>,
+    threads: usize,
+    finished: bool,
 }
 
 impl Validator {
     pub fn open(path: impl AsRef<Path>, schema: &[u8]) -> Result<Validator> {
-        Self::new(Query::open(path, QueryOptions::default())?, schema)
+        let path = path.as_ref();
+        let v = Self::new(Query::open(path, QueryOptions::default())?, schema)?;
+        Ok(Validator { path: Some(path.to_owned()), ..v })
     }
 
     pub fn from_bytes(bytes: impl Into<Vec<u8>>, format: Format, schema: &[u8]) -> Result<Validator> {
@@ -313,8 +420,22 @@ impl Validator {
     }
 
     fn new(query: Query, schema: &[u8]) -> Result<Validator> {
-        let rules = parse_schema(query.header(), schema)?;
-        Ok(Validator { query, rules, errors: Vec::new(), rows_valid: 0, rows_invalid: 0 })
+        let checker = Checker { n_columns: query.header().len(), rules: parse_schema(query.header(), schema)? };
+        Ok(Validator {
+            query,
+            checker,
+            errors: Vec::new(),
+            rows_valid: 0,
+            rows_invalid: 0,
+            path: None,
+            threads: 0,
+            finished: false,
+        })
+    }
+
+    /// How many threads [`Validator::check_all`] uses. Zero means one per CPU.
+    pub fn with_threads(self, threads: usize) -> Validator {
+        Validator { threads, ..self }
     }
 
     pub fn header(&self) -> &[Vec<u8>] {
@@ -323,29 +444,60 @@ impl Validator {
 
     /// Moves to the next row and checks it. `false` at the end.
     pub fn advance(&mut self) -> Result<bool> {
-        if !self.query.advance()? {
+        if self.finished || !self.query.advance()? {
             return Ok(false);
         }
-        self.errors.clear();
-        let row = self.query.row();
-        let errors = &mut self.errors;
-        let columns = self.query.header().len();
-        if row.len() < columns {
-            errors.push(RowError { column: None, kind: ErrorKind::TooFewFields });
-        } else if row.len() > columns {
-            errors.push(RowError { column: None, kind: ErrorKind::TooManyFields });
-        }
-        for rule in &self.rules {
-            if let Some(value) = row.get(rule.column) {
-                rule.check(value, |kind| errors.push(RowError { column: Some(rule.column), kind }));
-            }
-        }
-        if errors.is_empty() {
+        self.checker.check(self.query.row(), &mut self.errors);
+        if self.errors.is_empty() {
             self.rows_valid += 1;
         } else {
             self.rows_invalid += 1;
         }
         Ok(true)
+    }
+
+    /// Checks all rows, on every core if the input is a large file. `visit` gets
+    /// them in runs, in file order, and returns whether to go on. If a row cannot
+    /// be read, it has seen some of the rows before it.
+    pub fn check_all(&mut self, options: CheckOptions, mut visit: impl FnMut(Checked) -> Result<bool>) -> Result<()> {
+        if self.row_number() != 0 || self.finished {
+            return Err(Error::ValidatorAlreadyStarted);
+        }
+        // An invalid row near the start is found without any threads.
+        let mut go_on = !options.stop_at_invalid || self.next_run(options, &mut visit)?;
+        if let Some(path) = self.path.take().filter(|_| go_on && !self.finished) {
+            let before = (self.rows_valid, self.rows_invalid);
+            (self.rows_valid, self.rows_invalid) = (0, 0);
+            let (valid, invalid) = (&mut self.rows_valid, &mut self.rows_invalid);
+            if parallel::check(&path, &self.checker, options, self.threads, |run| count(valid, invalid, run, &mut visit))? {
+                self.finished = true;
+                return Ok(());
+            }
+            (self.rows_valid, self.rows_invalid) = before;
+        }
+        while go_on && !self.finished {
+            go_on = self.next_run(options, &mut visit)?;
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Checks some rows on this thread.
+    fn next_run(&mut self, options: CheckOptions, visit: &mut impl FnMut(Checked) -> Result<bool>) -> Result<bool> {
+        const ROWS: u64 = 1024;
+        const BYTES: usize = 1024 * 1024;
+        let mut run = Checked::default();
+        while run.rows < ROWS && run.valid.len() + run.kept_bytes < BYTES {
+            if !self.query.advance()? {
+                self.finished = true;
+                break;
+            }
+            self.checker.add(&mut run, &mut self.errors, self.query.row(), options)?;
+            if options.stop_at_invalid && run.rows_invalid > 0 {
+                break;
+            }
+        }
+        count(&mut self.rows_valid, &mut self.rows_invalid, run, visit)
     }
 
     /// Like [`Validator::advance`], for callers that hand out text: a value
@@ -391,58 +543,54 @@ impl Validator {
     /// Checks the whole input. Counts everything, keeps details of the first
     /// `max_errors` errors.
     pub fn report(&mut self, max_errors: usize) -> Result<Report> {
-        if self.row_number() != 0 {
-            return Err(Error::ValidatorAlreadyStarted);
-        }
         let mut report = Report { header: self.header().to_vec(), ..Default::default() };
-        while self.advance()? {
-            for e in &self.errors {
-                report.errors_total += 1;
-                report.counts[e.kind as usize] += 1;
-                if report.errors.len() < max_errors {
-                    let value = e.value(self.row()).to_vec();
-                    report.errors.push(ReportedError { row: self.row_number(), error: *e, value });
+        let options = CheckOptions { keep_errors: max_errors, ..Default::default() };
+        self.check_all(options, |run| {
+            report.errors_total += run.errors_total;
+            for (all, n) in report.counts.iter_mut().zip(run.counts) {
+                *all += n;
+            }
+            for row in &run.invalid {
+                for e in row.errors.iter().take(max_errors - report.errors.len()) {
+                    report.errors.push(ReportedError { row: row.number, error: *e, value: row.value(e).to_vec() });
                 }
             }
-        }
+            Ok(true)
+        })?;
         report.rows_valid = self.rows_valid;
         report.rows_invalid = self.rows_invalid;
         Ok(report)
     }
 
-    /// Checks the rest of the input and appends JSON: with `full` an array of
-    /// the invalid rows, otherwise `true` or `false`, stopping at the first
-    /// invalid row.
+    /// Checks the input and appends JSON: with `full` an array of the invalid
+    /// rows, otherwise `true` or `false`, stopping at the first invalid row.
     pub fn write_outcome(&mut self, out: &mut Vec<u8>, full: bool) -> Result<()> {
         self.check_header_utf8()?;
         if !full {
-            while self.advance_utf8()? {
-                if self.rows_invalid > 0 {
-                    out.extend(b"false");
-                    return Ok(());
-                }
-            }
-            out.extend(b"true");
+            let options = CheckOptions { utf8: true, stop_at_invalid: true, ..Default::default() };
+            self.check_all(options, |run| Ok(run.rows_invalid == 0))?;
+            out.extend(if self.rows_invalid == 0 { &b"true"[..] } else { b"false" });
             return Ok(());
         }
+        let header = self.header().to_vec();
         out.push(b'[');
         let mut first = true;
-        while self.advance_utf8()? {
-            if self.errors.is_empty() {
-                continue;
+        self.check_all(CheckOptions { utf8: true, keep_errors: usize::MAX, ..Default::default() }, |run| {
+            for row in &run.invalid {
+                if !std::mem::take(&mut first) {
+                    out.push(b',');
+                }
+                out.extend(b"{\"values\":");
+                write_json_strings(out, row.row.iter());
+                out.extend(b",\"errors\":");
+                write_list(out, &row.errors, |out, e| {
+                    out.push(b'{');
+                    write_error_fields(out, e, &header, row.value(e));
+                });
+                out.push(b'}');
             }
-            if !std::mem::take(&mut first) {
-                out.push(b',');
-            }
-            out.extend(b"{\"values\":");
-            write_json_strings(out, self.row().iter());
-            out.extend(b",\"errors\":");
-            write_list(out, &self.errors, |out, e| {
-                out.push(b'{');
-                write_error_fields(out, e, self.header(), e.value(self.row()));
-            });
-            out.push(b'}');
-        }
+            Ok(true)
+        })?;
         out.push(b']');
         Ok(())
     }
@@ -453,6 +601,20 @@ impl Validator {
             write_error(out, self.row_number(), e, self.header(), e.value(self.row()));
         });
     }
+}
+
+/// Numbers the rows of `run` from the start of the input and hands it on.
+fn count(
+    rows_valid: &mut u64,
+    rows_invalid: &mut u64,
+    mut run: Checked,
+    visit: &mut impl FnMut(Checked) -> Result<bool>,
+) -> Result<bool> {
+    let before = *rows_valid + *rows_invalid;
+    run.invalid.iter_mut().for_each(|row| row.number += before);
+    *rows_valid += run.rows - run.rows_invalid;
+    *rows_invalid += run.rows_invalid;
+    visit(run)
 }
 
 #[derive(Clone, Debug)]

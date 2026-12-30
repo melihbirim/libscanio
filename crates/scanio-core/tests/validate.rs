@@ -224,3 +224,59 @@ fn routing_to_files() {
     assert_eq!(run(&TempFile::new(".csv", "a,b\n1,2\n3,\"4\n")).err(), Some(Error::UnterminatedQuote));
     assert!(!good.0.exists() && !bad.0.exists());
 }
+
+#[test]
+fn every_number_of_threads_gives_the_same_result() {
+    const SCHEMA: &[u8] = br#"{"n":{"type":"integer","max":90},"s":{"required":true,"max_len":3}}"#;
+    let n = |i: usize| if i % 1000 == 999 { "x".to_string() } else { (i * 7 % 93).to_string() };
+    let s = |i: usize| ["ab", "", "abc", "\u{e9}\u{e9}\u{e9}", "abcd"][i * i % 5];
+    let rows = 60_000;
+    let csv: String = (0..rows).map(|i| format!("{},{}{}\n", n(i), s(i), if i % 777 == 0 { ",more" } else { "" })).collect();
+    let json: Vec<String> = (0..rows).map(|i| format!("{{\"n\":\"{}\",\"s\":\"{}\"}}", n(i), s(i))).collect();
+    let good: String = "1,ab\n".repeat(rows);
+    for (suffix, text) in [
+        (".csv", format!("n,s\n{csv}")),
+        (".ndjson", json.join("\n")),
+        (".json", format!("[{}]", json.join(","))),
+        (".csv", format!("n,s\n{good}")),
+        (".csv", format!("n,s\n{good}x,ab\n{good}")),
+        // The first of two problems decides.
+        (".csv", format!("n,s\n{good}1,\"x\n{good}x,ab\n")),
+        (".csv", format!("n,s\n{good}x,ab\n1,\"x\n{good}")),
+        (".json", format!("[{},{{\"n\":", json.join(","))),
+    ] {
+        let file = TempFile::new(suffix, &text);
+        let outcome = |threads: usize, full: bool| {
+            let mut out = Vec::new();
+            Validator::open(&file, SCHEMA).unwrap().with_threads(threads).write_outcome(&mut out, full).map(|()| out)
+        };
+        let report = |threads: usize, max_errors: usize| {
+            let mut v = Validator::open(&file, SCHEMA).unwrap().with_threads(threads);
+            let mut out = Vec::new();
+            v.report(max_errors)?.write_json(&mut out);
+            assert!(!v.advance().unwrap() && v.report(1).is_err());
+            Ok::<_, Error>(out)
+        };
+        // Row by row, without any of the shared code.
+        let mut v = Validator::open(&file, SCHEMA).unwrap();
+        let mut errors = 0;
+        let end = loop {
+            match v.advance() {
+                Ok(true) => errors += v.errors().len(),
+                end => break end,
+            }
+        };
+        let r = Validator::open(&file, SCHEMA).unwrap().with_threads(4).report(usize::MAX);
+        match end {
+            Ok(_) => assert_eq!((r.as_ref().unwrap().rows_invalid, r.as_ref().unwrap().errors.len()), (v.rows_invalid(), errors)),
+            Err(e) => assert_eq!(r.err(), Some(e)),
+        }
+        for threads in [2, 3, 8] {
+            assert!(outcome(threads, true) == outcome(1, true));
+            assert_eq!(outcome(threads, false), outcome(1, false));
+            for max_errors in [1, 100, usize::MAX] {
+                assert!(report(threads, max_errors) == report(1, max_errors), "{suffix} {threads} {max_errors}");
+            }
+        }
+    }
+}

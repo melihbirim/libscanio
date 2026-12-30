@@ -6,6 +6,7 @@
 //! with the file. Records are independent, so results do not depend on how the
 //! file was cut.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,7 @@ use crate::order::Best;
 use crate::query::{matches, Format, Query, QueryOptions};
 use crate::reader::{is_blank, without_cr, Blank, LineCount, ObjectScan};
 use crate::row::{OwnedRow, Row};
+use crate::validate::{CheckOptions, Checked, Checker};
 
 const WORKER_CHUNK: usize = 1024 * 1024;
 const MIN_BYTES_PER_THREAD: u64 = 64 * 1024;
@@ -425,23 +427,26 @@ impl<'a> Table<'a> {
     }
 
     /// Reads the file in blocks on several threads. `merge` gets the result of
-    /// each block in file order, and the next blocks start only after that. So
-    /// memory depends on the size of a block and not on that of the file.
+    /// each block in file order, up to the first that failed, and returns whether
+    /// to go on. The next blocks start only after that. So memory depends on the
+    /// size of a block and not on that of the file.
     fn read_blocks<S: Sync, T: Send>(
         &self,
         threads: usize,
         block: u64,
         mut state: S,
         read: impl Fn(&S, Range) -> Result<T> + Sync,
-        mut merge: impl FnMut(&mut S, T) -> Result<()>,
+        mut merge: impl FnMut(&mut S, T) -> Result<bool>,
     ) -> Result<S> {
         let bytes = self.bytes();
         let threads = thread_count(threads, bytes);
         // Smaller blocks for a small file, so that every thread has one.
         let n = usize::try_from(bytes.div_ceil(block)).unwrap_or(usize::MAX).max(threads);
         for ranges in self.ranges(n)?.chunks(threads) {
-            for part in all(run(ranges.to_vec(), |range| read(&state, range))?)? {
-                merge(&mut state, part)?;
+            for part in run(ranges.to_vec(), |range| read(&state, range))? {
+                if !merge(&mut state, part?)? {
+                    return Ok(state);
+                }
             }
         }
         self.finish()?;
@@ -566,6 +571,48 @@ pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usi
     Columns::concat(parts, n_columns)
 }
 
+/// Checks the rows of a file for [`crate::Validator`]. `visit` gets the blocks in
+/// file order and returns whether to go on. Returns `false` without a call if
+/// the file is better read by one thread.
+pub(crate) fn check(
+    path: &Path,
+    checker: &Checker,
+    options: CheckOptions,
+    threads: usize,
+    mut visit: impl FnMut(Checked) -> Result<bool>,
+) -> Result<bool> {
+    let no_options = QueryOptions::default();
+    let table = Table::open(path, &no_options)?;
+    if thread_count(threads, table.bytes()) == 1 {
+        return Ok(false);
+    }
+    if let Layout::JsonArray(_) = table.layout {
+        // Finding the ranges reads the whole file. That is a waste if an early
+        // row ends the search, and hides which error comes first.
+        if options.stop_at_invalid || table.file.for_each_object_end(|_| ()).is_err() {
+            return Ok(false);
+        }
+    }
+    let read = |_: &(), range| {
+        let stopped = Cell::new(false);
+        let part = (Checked::default(), Vec::new());
+        let read = table.read(range, Need::UpTo(None), part, |_, _| true, |(checked, errors), row| {
+            checker.add(checked, errors, row, options)?;
+            if options.stop_at_invalid && checked.rows_invalid > 0 {
+                stopped.set(true);
+                return Err(Error::Unexpected);
+            }
+            Ok(())
+        });
+        match read {
+            Err(_) if stopped.get() => Ok(Checked { rows: 1, rows_invalid: 1, ..Default::default() }),
+            read => Ok(read?.0),
+        }
+    };
+    table.read_blocks(threads, BLOCK, (), read, |_, checked| visit(checked))?;
+    Ok(true)
+}
+
 /// How much one worker reads before its results are merged.
 const BLOCK: u64 = 8 * 1024 * 1024;
 
@@ -610,7 +657,7 @@ fn group_blocks(table: &Table<'_>, group_column: usize, agg_column: usize, threa
         for (group, v) in values {
             total.add(positions[group as usize], v);
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -629,7 +676,7 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
     };
     table.read_blocks(threads, BLOCK, Aggregate::default(), read, |total, values| {
         values.into_iter().for_each(|v| total.add(v));
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -685,7 +732,7 @@ fn top_k_blocks(
                 best.insert(key, row);
             }
         }
-        Ok(())
+        Ok(true)
     })?;
     Ok(best.into_sorted())
 }
