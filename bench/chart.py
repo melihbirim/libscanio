@@ -3,6 +3,10 @@
 
     python3 bench/chart.py "1M rows, 425 MB" docs/compare-1m.svg results.txt [more.txt]
 
+With --one-question as the last argument, for the output of compare.py --convert,
+the time of the conversion is part of every query. With --without-pandas, pandas is
+only a line of text, for when its bars would make all others too short to compare.
+
 Each panel has its own scale, linear and from zero.
 """
 import re
@@ -10,6 +14,7 @@ import sys
 from html import escape
 
 NAMES = {"libscanio": "libscanio", "duckdb": "DuckDB", "polars": "Polars", "pyarrow": "PyArrow", "pandas": "pandas"}
+CONVERSION = "conversion to Parquet"
 WIDTH, GAP, TOP, ROW, HEAD = 880, 40, 74, 24, 34
 PANEL, LABEL, VALUE = (WIDTH - GAP - 48) / 2, 74, 62
 STYLE = """
@@ -35,7 +40,7 @@ def results(paths):
                 cells = [c.strip() for c in line.strip().strip("|").split("|")]
                 if cells[0] == "query":
                     engines = cells[1:]
-                elif engines and re.match(r"[\d.]+ / \d+$", cells[1] if len(cells) > 1 else ""):
+                elif engines and re.match(r"([\d.]+ / \d+|-)$", cells[1] if len(cells) > 1 else ""):
                     pairs = [re.fullmatch(r"([\d.]+) / (\d+)", c) for c in cells[1:]]
                     found[cells[0]] = {e: (float(m[1]), int(m[2])) if m else None for e, m in zip(engines, pairs)}
     return found, about
@@ -65,16 +70,27 @@ def panel(x, y, title, values, unit):
 
 
 def main(title, target, *paths):
-    found, about = results(paths)
-    panels = [(q, {e: (row.get(e) or (None,))[0] for e in NAMES}, "s") for q, row in found.items()]
-    memory = {e: max(row[e][1] for row in found.values() if row.get(e)) for e in NAMES}
+    one_question, without_pandas = "--one-question" in paths, "--without-pandas" in paths
+    found, about = results([p for p in paths if not p.startswith("--")])
+    note = "NYC taxi data, 51 columns. Every engine returned the same answer."
+    cost = found.pop(CONVERSION, {})
+    if one_question:
+        found = {q: {e: (v[0] + cost[e][0], max(v[1], cost[e][1])) if cost.get(e) else v for e, v in row.items()}
+                 for q, row in found.items()}
+        note = "libscanio reads the CSV, the others convert it to Parquet first. Same answers."
+    if without_pandas:
+        times = [row.pop("pandas")[0] for row in found.values()]
+        note = f"NYC taxi data, 51 columns. Same answers. Not drawn: pandas, {min(times):.0f} to {max(times):.0f} s."
+    engines = [e for e in NAMES if any(row.get(e) for row in found.values())]
+    panels = [(q, {e: (row.get(e) or (None,))[0] for e in engines}, "s") for q, row in found.items()]
+    memory = {e: max(row[e][1] for row in found.values() if row.get(e)) for e in engines}
     panels.append(("most memory used by any query", memory, "MB"))
-    step = HEAD + ROW * len(NAMES) + 18
+    step = HEAD + ROW * len(engines) + 18
     height = TOP + step * ((len(panels) + 1) // 2) + 36
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" role="img" aria-label="{escape(title)}: time per query and peak memory">',
            f"<style>{STYLE}</style>", f'<rect class="bg" width="{WIDTH}" height="{height}" rx="6"/>',
            f'<text class="title" x="24" y="34">{escape(title)}: time per query, shorter is better</text>',
-           f'<text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Every engine returned the same answer.</text>']
+           f'<text class="soft" x="24" y="55">Each panel has its own scale, from zero. {note}</text>']
     for i, p in enumerate(panels):
         out += panel(24 + (i % 2) * (PANEL + GAP), TOP + (i // 2) * step, *p)
     out.append(f'<text class="soft" x="24" y="{height - 16}">{escape(about)}</text></svg>')
