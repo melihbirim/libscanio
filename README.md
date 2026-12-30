@@ -62,7 +62,9 @@ A broken CSV quote or a cut-off JSON record is an error everywhere but in a
 plain `count()`, which does not read the rows. Other mistakes in a JSON record,
 such as `{"a": 1, "c" 3}`, go unnoticed by `scan()`, `scan_array()` and
 `aggregate()` if they come after the last column those need; `validate()` finds
-them.
+them. Values without quotes are not checked by any function: `{"a": oops}` and
+`{"a": 01}` are read as text, and `validate()` only notices them if a rule for
+the column does ([issue 11](https://github.com/melihbirim/libscanio/issues/11)).
 
 ## Quickstart
 

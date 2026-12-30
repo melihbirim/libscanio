@@ -21,7 +21,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 
 After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
 
-Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
+Later, if someone needs it: a strict mode that checks every JSON record completely ([issue 11](https://github.com/melihbirim/libscanio/issues/11)), Parquet, one row per list element, `tags[0]`.
 
 ## The rewrite in Rust
 
@@ -42,6 +42,7 @@ Correctness first, then speed.
 - Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon.
 - `unsafe` only at the C boundary.
 - `scan`, `scan_array` and `aggregate` do not notice a mistake such as `{"a":1,"c" 3}` in a JSON record behind the last column they need, unless the record does not end. A filtered `count`, `group_by`, `topk` and validation do. Kept: checking it everywhere doubles the time of `aggregate` and `scan_array` on NDJSON (1M rows, 4 cores: 0.2 s to 0.4 s).
+- JSON values without quotes are kept as text and not checked: `oops`, `01`, `1 2`, a missing value and a comma before `}` are accepted everywhere. Kept for 1.0, like the point above.
 
 ## Known differences from the Zig version
 
