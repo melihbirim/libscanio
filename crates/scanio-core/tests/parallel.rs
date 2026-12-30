@@ -164,6 +164,7 @@ fn every_function_agrees_with_one_thread() {
             let groups = scanio_core::group_by(&mut open(), 2, 1).unwrap().into_entries();
             let total = scanio_core::aggregate(&mut open(), 1).unwrap();
             let top = scanio_core::top_k(&mut open(), 1, 25, true).unwrap();
+            let sorted = scanio_core::order_by(&mut open(), 1, true).unwrap();
             let columns = QueryOptions { columns: Some(vec![2, 0, 2]), ..options.clone() };
             let mut q = Query::open(&file, columns.clone()).unwrap();
             let mut ids = Vec::new();
@@ -174,6 +175,7 @@ fn every_function_agrees_with_one_thread() {
                 assert_eq!(parallel::group_by(&file, &options, 2, 1, threads).unwrap().into_entries(), groups);
                 assert_eq!(parallel::aggregate(&file, &options, 1, threads).unwrap(), total);
                 assert_eq!(parallel::top_k(&file, &options, 1, 25, true, threads).unwrap(), top);
+                assert!(parallel::order_by(&file, &options, 1, true, threads).unwrap() == sorted);
                 let c = parallel::scan_columns(&file, &columns, threads).unwrap();
                 assert!(c.columns.len() == 3 && c.columns[1].data == ids && c.columns[0].data == c.columns[2].data);
             }

@@ -292,8 +292,9 @@ pub fn order_by_json(path: Unknown, column: Unknown, condition: Unknown, descend
     let (condition, descending) = (optional_text(condition)?, flag(descending, false)?);
     let run = || {
         let (options, column) = sorted_options(&path, &column, condition.as_deref())?;
-        let mut q = open(&path, options)?;
-        let rows = core::order_by(&mut q, column, descending).map_err(|e| named(q.extra_columns())(e))?;
+        let rows = parallel::order_by(path_from_bytes(path.as_bytes())?, &options, column, descending, 0)
+            .map_err(named(&options.extra_columns))?;
+        let q = open(&path, options)?;
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");

@@ -21,7 +21,7 @@ use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::ndjson::starts_an_array;
 use crate::number::parse_numeric;
-use crate::order::Best;
+use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
 use crate::reader::{is_blank, without_cr, Blank, LineCount, ObjectScan};
 use crate::row::{OwnedRow, Row};
@@ -458,6 +458,14 @@ impl<'a> Table<'a> {
         if self.seen.iter().all(|s| s.load(Ordering::Relaxed)) { Ok(()) } else { Err(Error::UnknownColumn) }
     }
 
+    /// How many fields of a row are not extra columns.
+    fn visible(&self) -> usize {
+        match self.layout {
+            Layout::Csv(_) => usize::MAX,
+            _ => self.header.len() - self.options.extra_columns.len(),
+        }
+    }
+
     fn last_column(&self, others: impl IntoIterator<Item = usize>) -> usize {
         crate::last_column(&self.options.predicates, others).unwrap_or(0)
     }
@@ -709,8 +717,7 @@ fn top_k_blocks(
     block: u64,
 ) -> Result<Vec<(f64, OwnedRow)>> {
     let need = Need::AllAfter(table.last_column([column]));
-    let visible = table.header.len() - table.options.extra_columns.len();
-    let visible = if let Layout::Csv(_) = table.layout { usize::MAX } else { visible };
+    let visible = table.visible();
     let key = |row: Row<'_>| row.get(column).and_then(parse_numeric);
     let read = |total: &Best<OwnedRow>, range| {
         // The keys of the best rows of this block, and all rows that were ever
@@ -735,6 +742,32 @@ fn top_k_blocks(
         Ok(true)
     })?;
     Ok(best.into_sorted())
+}
+
+/// [`crate::order_by`] for a file, with the same rows in the same order.
+pub fn order_by(
+    path: impl AsRef<Path>,
+    options: &QueryOptions,
+    column: usize,
+    descending: bool,
+    threads: usize,
+) -> Result<Vec<OwnedRow>> {
+    if is_special(options) {
+        return crate::order_by(&mut Query::open(path, options.clone())?, column, descending);
+    }
+    let table = Table::open(path.as_ref(), options)?;
+    let threads = thread_count(threads, table.bytes());
+    let need = Need::AllAfter(table.last_column([]));
+    let parts = run(table.ranges(threads)?, |range| {
+        table.read(range, need, Unsorted::default(), |_, _| true, |rows, row| {
+            rows.push(row.head(table.visible()), row.get(column), column);
+            Ok(())
+        })
+    })?;
+    let mut rows = Unsorted::default();
+    all(parts)?.into_iter().for_each(|part| rows.append(part));
+    table.finish()?;
+    rows.sort(column, descending, threads)
 }
 
 #[cfg(test)]
