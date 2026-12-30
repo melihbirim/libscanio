@@ -32,35 +32,25 @@ impl Fields {
     pub(crate) fn split(&mut self, line: &[u8], delimiter: u8, limits: &InputLimits, stop: Option<usize>) -> Result<()> {
         self.spans.clear();
         self.unescaped.clear();
-        self.rest = None;
         let wanted = stop.map_or(usize::MAX, |s| s.saturating_add(1));
-        let mut pos = 0;
-        let mut count = 0;
-        loop {
-            limits.check_field(count)?;
-            count += 1;
-            let (span, next) = self.field(line, pos, delimiter)?;
+        let may_stop = limits.max_fields.is_none();
+        self.rest = self.each_field(line, 0, delimiter, limits, |spans, count, span| {
             if count <= wanted {
-                self.spans.push(span);
-                if count == wanted && limits.max_fields.is_none() {
-                    self.rest = next;
-                    return self.check_rest(line, delimiter);
-                }
+                spans.push(span);
             }
-            match next {
-                Some(n) => pos = n,
-                None => return Ok(()),
-            }
-        }
+            count < wanted || !may_stop
+        })?;
+        self.check_rest(line, delimiter)
     }
 
     /// Adds the fields that [`Fields::split`] left out.
     #[inline]
     pub(crate) fn split_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
-        while let Some(pos) = self.rest.take() {
-            let (span, next) = self.field(line, pos, delimiter)?;
-            self.spans.push(span);
-            self.rest = next;
+        if let Some(pos) = self.rest.take() {
+            self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |spans, _, span| {
+                spans.push(span);
+                true
+            })?;
         }
         Ok(())
     }
@@ -77,24 +67,46 @@ impl Fields {
     #[inline(never)]
     fn check_fields(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<()> {
         let unescaped = self.unescaped.len();
-        let mut next = Some(pos);
-        while let Some(pos) = next {
-            next = self.field(line, pos, delimiter)?.1;
-        }
+        self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |_, _, _| true)?;
         self.unescaped.truncate(unescaped);
         Ok(())
     }
 
-    /// The field that starts at `pos`, and where the next one starts.
-    #[inline]
-    fn field(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<(Span, Option<usize>)> {
-        if line.get(pos) == Some(&b'"') {
-            return self.quoted(line, pos + 1, delimiter);
+    /// Calls `take` with the number of each field from `pos` on, counted from
+    /// one, and the field, until it returns `false`. Returns where the next
+    /// field starts, if there is one.
+    #[inline(always)]
+    fn each_field(
+        &mut self,
+        line: &[u8],
+        mut pos: usize,
+        delimiter: u8,
+        limits: &InputLimits,
+        mut take: impl FnMut(&mut Vec<Span>, usize, Span) -> bool,
+    ) -> Result<Option<usize>> {
+        let mut delimiters = Delimiters::new(line, pos, delimiter);
+        let mut count = 0;
+        loop {
+            limits.check_field(count)?;
+            count += 1;
+            let (span, next) = if line.get(pos) == Some(&b'"') {
+                let (span, next) = self.quoted(line, pos + 1, delimiter)?;
+                if let Some(next) = next {
+                    delimiters.skip_to(next);
+                }
+                (span, next)
+            } else {
+                match delimiters.next() {
+                    Some(end) => (Span::line(pos, end), Some(end + 1)),
+                    None => (Span::line(pos, line.len()), None),
+                }
+            };
+            let go_on = take(&mut self.spans, count, span);
+            match next {
+                Some(next) if go_on => pos = next,
+                next => return Ok(next),
+            }
         }
-        Ok(match find_delimiter(line, pos, delimiter) {
-            Some(end) => (Span::line(pos, end), Some(end + 1)),
-            None => (Span::line(pos, line.len()), None),
-        })
     }
 
     /// `open` is the position after the opening quote. Returns the field and
@@ -124,26 +136,91 @@ impl Fields {
     }
 }
 
-/// Fields are usually a few bytes long, where checking eight bytes at a time
-/// beats calling a vectorised search.
-#[inline]
-fn find_delimiter(line: &[u8], from: usize, delimiter: u8) -> Option<usize> {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let pattern = LOW * delimiter as u64;
-    let mut pos = from;
-    for _ in 0..4 {
-        let Some(word) = line.get(pos..).and_then(|rest| rest.first_chunk::<8>()) else {
-            return line.get(pos..)?.iter().position(|&c| c == delimiter).map(|i| pos + i);
-        };
-        let x = u64::from_le_bytes(*word) ^ pattern;
-        let found = x.wrapping_sub(LOW) & !x & HIGH;
-        if found != 0 {
-            return Some(pos + found.trailing_zeros() as usize / 8);
+/// The positions of the delimiters in a line, also of those in quotes.
+///
+/// Fields are usually a few bytes long, so a search for each of them would look
+/// at most bytes twice. This looks at 64 bytes at once and keeps what it found.
+struct Delimiters<'a> {
+    line: &'a [u8],
+    delimiter: u8,
+    block: usize,
+    /// One bit per byte of the block, without the delimiters already returned.
+    found: u64,
+    /// Where to look when the block has no more.
+    next_block: usize,
+}
+
+impl<'a> Delimiters<'a> {
+    #[inline(always)]
+    fn new(line: &'a [u8], from: usize, delimiter: u8) -> Self {
+        let mut d = Delimiters { line, delimiter, block: from, found: 0, next_block: from };
+        // After a quote it is too early to look: `skip_to` comes first.
+        if line.get(from).is_some_and(|b| *b != b'"') {
+            d.found = find_in_block(line, from, delimiter);
+            d.next_block += BLOCK;
         }
-        pos += 8;
+        d
     }
-    memchr(delimiter, &line[pos..]).map(|i| pos + i)
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        while self.found == 0 {
+            if self.next_block >= self.line.len() {
+                return None;
+            }
+            self.block = self.next_block;
+            self.next_block += BLOCK;
+            self.found = find_in_block(self.line, self.block, self.delimiter);
+        }
+        let pos = self.block + self.found.trailing_zeros() as usize;
+        self.found &= self.found - 1;
+        Some(pos)
+    }
+
+    /// Leaves out the delimiters before `pos`, which is not before the last one
+    /// returned.
+    #[inline(always)]
+    fn skip_to(&mut self, pos: usize) {
+        if pos < self.next_block {
+            self.found &= u64::MAX << (pos - self.block);
+        } else {
+            self.found = 0;
+            self.next_block = pos;
+        }
+    }
+}
+
+const BLOCK: usize = 64;
+
+/// Bit `i` is set if `line[at + i]` is `byte`. `at` is inside the line.
+#[inline(always)]
+fn find_in_block(line: &[u8], at: usize, byte: u8) -> u64 {
+    let rest = &line[at..];
+    if let Some(block) = rest.first_chunk() {
+        return equal_bytes(block, byte);
+    }
+    if let Some(block) = line.last_chunk() {
+        return equal_bytes(block, byte) >> (BLOCK - rest.len());
+    }
+    let mut block = [!byte; BLOCK];
+    block[..rest.len()].copy_from_slice(rest);
+    equal_bytes(&block, byte)
+}
+
+/// Bit `i` is set if `block[i]` is `byte`.
+///
+/// Compilers turn 16 bytes at a time into one comparison where the CPU can.
+#[inline(always)]
+fn equal_bytes(block: &[u8; BLOCK], byte: u8) -> u64 {
+    let mut found = 0;
+    for (i, bytes) in block.as_chunks::<16>().0.iter().enumerate() {
+        let mut equal = 0u16;
+        for (j, b) in bytes.iter().enumerate() {
+            equal |= u16::from(*b == byte) << j;
+        }
+        found |= u64::from(equal) << (16 * i);
+    }
+    found
 }
 
 /// Appends `field`, quoted if a reader would otherwise split it differently.
@@ -197,6 +274,38 @@ mod tests {
         ] {
             assert_eq!(split(line).unwrap(), want, "{line}");
         }
+    }
+
+    #[test]
+    fn delimiters_are_found_wherever_they_are() {
+        // Every length around the block size, with bytes that differ from the
+        // delimiter in one bit next to it.
+        for len in 0..200 {
+            for step in [1, 2, 3, 7, 64, 65, 300] {
+                for from in [0, 1, 63, 64, 65, 130] {
+                    let line: Vec<u8> = (0..len).map(|i| if i % step == 0 { b',' } else { [b'-', 0xac, 0, 0xff][i % 4] }).collect();
+                    let mut d = Delimiters::new(&line, from, b',');
+                    let want: Vec<usize> = (from..len).filter(|i| i % step == 0).collect();
+                    assert_eq!(std::iter::from_fn(|| d.next()).collect::<Vec<_>>(), want, "{len} {step} {from}");
+                    for to in [from, from + 1, from + 63, from + 64, from + 90] {
+                        let mut d = Delimiters::new(&line, from, b',');
+                        d.skip_to(to);
+                        let want: Vec<usize> = (to..len).filter(|i| i % step == 0).collect();
+                        assert_eq!(std::iter::from_fn(|| d.next()).collect::<Vec<_>>(), want, "{len} {step} {from} {to}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_is_compared_byte_by_byte() {
+        let block: [u8; BLOCK] = std::array::from_fn(|i| (i * 37 % 256) as u8);
+        for byte in 0..=255 {
+            let want = (0..BLOCK).filter(|&i| block[i] == byte).fold(0, |all, i| all | 1u64 << i);
+            assert_eq!(equal_bytes(&block, byte), want);
+        }
+        assert_eq!(equal_bytes(&[7; BLOCK], 7), u64::MAX);
     }
 
     #[test]
