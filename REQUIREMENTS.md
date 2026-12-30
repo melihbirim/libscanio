@@ -10,12 +10,15 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 
 - [x] `group_by` without a filter is right on JSON files.
 - [x] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
-- [ ] NDJSON in `bench/compare.py`, against the same engines.
+- [x] NDJSON in `bench/compare.py`, against the same engines.
 - [x] Blank and broken NDJSON lines mean the same everywhere.
 - [x] Every core for `topk`, `aggregate`, `group_by` and `scan_array` in every format, with the results of one thread to the last bit. `scan`, and `scan_array` with a limit, stay on one thread.
 - [x] Every core for validation: outcome, report and files, with the results of one thread.
 - [x] Every core for `order_by`, also with the results of one thread.
+- [ ] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
+
+After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
 
 Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
 
