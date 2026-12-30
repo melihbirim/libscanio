@@ -14,6 +14,10 @@ it does not exist, and timed), while libscanio still reads the CSV:
 
     python3 bench/compare.py trips.csv --parquet trips.parquet
 
+With --ndjson, every engine reads an NDJSON copy (made first if it does not exist):
+
+    python3 bench/compare.py trips.csv --ndjson trips.ndjson
+
 Needs: pip install duckdb polars pyarrow pandas, and the built Python extension.
 """
 import argparse
@@ -43,7 +47,8 @@ def header(path):
     if path.endswith(".parquet"):
         return []
     with open(path, encoding="utf-8") as f:
-        return f.readline().rstrip("\r\n").split(",")
+        line = f.readline()
+    return list(json.loads(line)) if path.endswith(".ndjson") else line.rstrip("\r\n").split(",")
 
 
 def libscanio(path):
@@ -68,6 +73,8 @@ def duckdb(path):
     miles, amount = "try_cast(trip_distance AS DOUBLE)", "try_cast(total_amount AS DOUBLE)"
     if path.endswith(".parquet"):
         t = f"read_parquet('{path}')"
+    elif path.endswith(".ndjson"):
+        t = f"read_ndjson('{path}', columns={{{columns}}})"
     connection = duckdb.connect()
     run = lambda sql: connection.execute(sql).fetchall()
     return {
@@ -84,7 +91,10 @@ def duckdb(path):
 def polars(path):
     import polars as pl
     parquet = path.endswith(".parquet")
-    scan = lambda: pl.scan_parquet(path) if parquet else pl.scan_csv(path, infer_schema=False)
+    if path.endswith(".ndjson"):
+        scan = lambda: pl.scan_ndjson(path, schema=dict.fromkeys(header(path), pl.String))
+    else:
+        scan = lambda: pl.scan_parquet(path) if parquet else pl.scan_csv(path, infer_schema=False)
     six = pl.col("rate_code_id") == (6 if parquet else "6")
     run = lambda q: q.collect(engine="streaming")
     miles, amount = pl.col("trip_distance").cast(pl.Float64, strict=False), pl.col("total_amount").cast(pl.Float64, strict=False)
@@ -100,6 +110,8 @@ def polars(path):
 
 
 def pyarrow(path):
+    if path.endswith(".ndjson"):
+        return pyarrow_ndjson(path)
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.csv as pacsv
@@ -136,8 +148,39 @@ def pyarrow(path):
     }
 
 
+def pyarrow_ndjson(path):
+    """Values stay text while reading: the JSON reader does not convert them."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+    import pyarrow.json as pajson
+    schema = pa.schema([(name, pa.string()) for name in header(path)])
+    options = pajson.ParseOptions(explicit_schema=schema, unexpected_field_behavior="ignore")
+    data = lambda: ds.dataset(path, schema=schema, format=ds.JsonFileFormat(parse_options=options))
+    number = lambda name: pc.field(name).cast(pa.float64())
+    six, far = pc.field("rate_code_id") == "6", number("trip_distance") > 5
+    rows = lambda table: list(zip(*(c.to_pylist() for c in table.columns)))
+
+    def topk():
+        amounts = data().to_table(columns={"total_amount": number("total_amount")})
+        return rows(data().take(pc.select_k_unstable(amounts, 10, [("total_amount", "descending")])))
+
+    return {
+        "count": lambda: data().count_rows(),
+        "count_eq": lambda: data().count_rows(filter=six),
+        "count_gt": lambda: data().count_rows(filter=far),
+        "rows_few": lambda: rows(data().to_table(filter=six)),
+        "rows_many": lambda: rows(data().to_table(columns=["trip_id", "total_amount"], filter=far)),
+        "group_by": lambda: rows(data().to_table(columns={"k": pc.field("passenger_count"), "v": number("total_amount")})
+                                 .group_by("k").aggregate([("v", "sum")])),
+        "topk": topk,
+    }
+
+
 def pandas(path):
     import pandas as pd
+    if path.endswith(".ndjson"):
+        return pandas_ndjson(path)
     if path.endswith(".parquet"):
         return pandas_parquet(path)
 
@@ -196,6 +239,47 @@ def pandas_parquet(path):
                                  .groupby("passenger_count", dropna=False)["total_amount"].sum().items()),
         "topk": topk,
     }
+
+
+def pandas_ndjson(path):
+    """read_json has no way to read only some of the columns."""
+    import pandas as pd
+    read = lambda: pd.read_json(path, lines=True, dtype=False, convert_dates=False)
+    number = lambda column: pd.to_numeric(column, errors="coerce")
+    rows = lambda frame: list(frame.itertuples(index=False, name=None))
+
+    def where(test, *columns):
+        frame = read()
+        kept = frame[test(frame)]
+        return kept[list(columns)] if columns else kept
+
+    def group_by():
+        frame = read()
+        return list(number(frame["total_amount"]).groupby(frame["passenger_count"], dropna=False).sum().items())
+
+    def topk():
+        frame = read()
+        return rows(frame.loc[number(frame["total_amount"]).nlargest(10).index])
+
+    six, far = lambda f: f["rate_code_id"] == "6", lambda f: number(f["trip_distance"]) > 5
+    return {
+        "count": lambda: len(read()),
+        "count_eq": lambda: len(where(six)),
+        "count_gt": lambda: len(where(far)),
+        "rows_few": lambda: rows(where(six)),
+        "rows_many": lambda: rows(where(far, "trip_id", "total_amount")),
+        "group_by": group_by,
+        "topk": topk,
+    }
+
+
+def make_ndjson(source, target):
+    """Every value as text, as in the CSV."""
+    import csv
+    with open(source, encoding="utf-8", newline="") as f, open(f"{target}.tmp", "w", encoding="utf-8") as out:
+        for row in csv.DictReader(f):
+            out.write(json.dumps(row, separators=(",", ":")) + "\n")
+    os.replace(f"{target}.tmp", target)
 
 
 def make_parquet(source, target):
@@ -260,6 +344,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("path")
     p.add_argument("--parquet", help="let the other engines read this Parquet copy")
+    p.add_argument("--ndjson", help="let every engine read this NDJSON copy")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--engines", default=",".join(ENGINES))
     p.add_argument("--queries", default=",".join(QUERIES))
@@ -267,6 +352,10 @@ def main():
     engines, failed = a.engines.split(","), False
     versions = {e: importlib.metadata.version(e) for e in engines if e != "libscanio"}
     converted = ""
+    if a.ndjson:
+        if not os.path.exists(a.ndjson):
+            make_ndjson(a.path, a.ndjson)
+        a.path = a.ndjson
     if a.parquet:
         if not os.path.exists(a.parquet):
             converted = f"Conversion to Parquet with DuckDB: {make_parquet(a.path, a.parquet):.1f} s"
