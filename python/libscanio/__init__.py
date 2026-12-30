@@ -96,7 +96,7 @@ class _Names:
     def __init__(self, path, names):
         self.names = names
         self.extra = []
-        self.json = path.endswith((b".ndjson", b".jsonl", b".json"))
+        self.json = path.lower().endswith((b".ndjson", b".jsonl", b".json"))
 
     def resolve(self, name):
         known = self.names + self.extra

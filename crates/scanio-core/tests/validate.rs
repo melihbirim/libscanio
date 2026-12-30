@@ -180,7 +180,7 @@ fn json_rows_follow_the_same_rules() {
 fn json_output() {
     let json = |text: &str, schema: &str| {
         let mut out = Vec::new();
-        report(text, schema).write_json(&mut out);
+        report(text, schema).write_json(&mut out).unwrap();
         String::from_utf8(out).unwrap()
     };
     assert_eq!(

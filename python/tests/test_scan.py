@@ -810,6 +810,17 @@ with tempfile.TemporaryDirectory() as directory:
             check(f'late rule {suffix}: a typo in {name} is named', message.endswith("UnknownColumn: 'user.mial'") or message, True)
         check(f'late rule {suffix}: a typo leaves no files', (os.path.exists(good), os.path.exists(bad)), (False, False))
 
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, 'DATA.NDJSON')
+    with open(path, 'w', encoding='utf-8-sig') as f:
+        f.write('{"a":1}\n{"a":2,"b":3}\n')
+    check('upper case extension and byte order mark', (libscanio.schema(path), libscanio.count(path, where='b = 3')), (['a'], 1))
+    path = os.path.join(td, 'x.json')
+    with open(path, 'w') as f:
+        f.write('[{"a":1},{"a":2}] {"a":3}')
+    check('nothing after the array, in batches', [list(libscanio.scan_batches(path, batch_size=n)) for n in (1, 2, 3)],
+          [[[{'a': '1'}], [{'a': '2'}]]] + [[[{'a': '1'}, {'a': '2'}]]] * 2)
+
 # Out of memory is an exception, and the process goes on. Only Linux enforces
 # this limit.
 if sys.platform == 'linux':
