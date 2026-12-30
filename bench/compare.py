@@ -8,6 +8,8 @@ gives the median. A query whose answers differ between engines gets no numbers.
 
     python3 bench/compare.py trips.csv [--rounds 5] [--engines libscanio,pandas]
 
+pandas may use 90% of the machine's memory; "out of memory" means it needed more.
+
 The file is NYC taxi data with a header line: csvql's bench/bench_taxi.sh gets it.
 With --parquet, the other engines read a Parquet copy of the file (made first if
 it does not exist, and timed), while libscanio still reads the CSV:
@@ -363,7 +365,19 @@ def peak_mb():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
 
 
+def limit_memory():
+    """pandas loads whole files. Let it fail before it takes the machine down."""
+    try:
+        import resource
+        limit = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 9 // 10
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ImportError, OSError, ValueError):
+        pass  # not every system has this limit
+
+
 def child(engine, query, path):
+    if engine == "pandas":
+        limit_memory()
     run = globals()[engine](path)[query]
     start = time.perf_counter()
     result = run()
@@ -443,6 +457,8 @@ def main():
         runs, answers = {e: [] for e in engines}, {}
         for round_ in range(a.rounds + 1):
             for e in engines:
+                if str(answers.get(e)).startswith("failed"):
+                    continue
                 path = copies.get(e) or (a.parquet if a.parquet and e != "libscanio" else a.path)
                 out = subprocess.run([sys.executable, __file__, "--child", e, query, path], capture_output=True, text=True)
                 if out.returncode:
@@ -456,6 +472,7 @@ def main():
             failed = True
             print(f"| {QUERIES[query]} | answers differ: {json.dumps(answers)[:900]} |")
             continue
+        answers = {e: "out of memory" if str(v).startswith("failed") and "memory" in v.lower() else v for e, v in answers.items()}
         cells = [f"{statistics.median(s for s, _ in runs[e]):.3f} / {max(m for _, m in runs[e]):.0f}" if runs[e]
                  else str(answers[e]) for e in engines]
         if a.convert:
