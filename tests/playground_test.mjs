@@ -39,6 +39,7 @@ add("list.json", '{"data": {"items": [\n{"a": 1, "b": {"c": null}},\n{"a": "x\\n
 add("broken.ndjson", '{"a": 1}\n{"a": 2,}\n');
 add("quote.csv", 'a,b\n1,"2\n');
 add("empty.csv", "");
+add("ba.csv", "b,a\n3,4\n");
 
 const commands = [
   ...["orders.csv", "orders.ndjson"].flatMap((f) => {
@@ -56,6 +57,8 @@ const commands = [
   }),
   `stats "my file.csv"`, `'my file.csv' --columns "first name"`, "./stats", "stats stats",
   "list.json --at data.items", "list.json", "list.json --at data.nope", "broken.ndjson", "quote.csv", "empty.csv", "missing.csv",
+  "stats empty.csv ba.csv", "stats ./stats ba.csv", "./stats ba.csv", "stats orders.ndjson orders.ndjson", "ba.csv 'my file.csv'",
+  "./stats orders.ndjson", "orders.ndjson list.json --count --where \"amount > 900\"", "orders.ndjson broken.ndjson --count --where \"amount > 900\"",
   "", "--help", "orders.csv --wrong", "orders.csv --limit x",
 ];
 

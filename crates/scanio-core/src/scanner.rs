@@ -1,9 +1,11 @@
 //! Streaming CSV scanner.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use crate::csv::Fields;
 use crate::error::{Error, Result};
+use crate::files::NextFile;
 use crate::limits::InputLimits;
 use crate::memory::copy;
 use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
@@ -45,6 +47,10 @@ pub struct Scanner {
     record: Record,
     /// Exceeding a limit ends the scan: every later call reports it again.
     failed: Option<Error>,
+    /// Files whose rows follow.
+    rest: VecDeque<NextFile>,
+    /// See [`NextFile::order`]. Of the file that is being read.
+    order: Option<Vec<usize>>,
 }
 
 impl Scanner {
@@ -65,7 +71,21 @@ impl Scanner {
         }
         fields.split(line, options.delimiter, &options.limits, None)?;
         let header = fields.row(line).iter().map(copy).collect::<Result<_>>()?;
-        Ok(Scanner { reader, options, header, fields, record, failed: None })
+        Ok(Scanner { reader, options, header, fields, record, failed: None, rest: VecDeque::new(), order: None })
+    }
+
+    pub(crate) fn set_rest(&mut self, rest: Vec<NextFile>) {
+        self.rest = rest.into();
+    }
+
+    /// Goes on with the next file, behind its header. `false` if there is none.
+    #[cold]
+    fn next_file(&mut self) -> Result<bool> {
+        let Some(next) = self.rest.pop_front() else { return Ok(false) };
+        self.reader = ChunkReader::open(&next.path, self.options.chunk_size)?;
+        self.reader.next_line(&self.options.limits)?;
+        self.order = next.order;
+        Ok(true)
     }
 
     pub(crate) fn has_more(&self) -> bool {
@@ -91,10 +111,23 @@ impl Scanner {
 
     #[inline]
     fn try_advance(&mut self) -> Result<bool> {
-        let Some(record) = self.reader.next_line(&self.options.limits)? else { return Ok(false) };
+        let record = loop {
+            match self.reader.next_line(&self.options.limits)? {
+                Some(record) => break record,
+                None if self.next_file()? => {}
+                None => return Ok(false),
+            }
+        };
         self.record = record;
         let line = self.reader.get(record);
-        self.fields.split(line, self.options.delimiter, &self.options.limits, self.options.stop_after_column)?;
+        let ScannerOptions { limits, delimiter, stop_after_column, .. } = &self.options;
+        match &self.order {
+            None => self.fields.split(line, *delimiter, limits, *stop_after_column)?,
+            Some(order) => {
+                self.fields.split(line, *delimiter, limits, None)?;
+                self.fields.reorder(order)?;
+            }
+        }
         Ok(true)
     }
 
@@ -115,7 +148,11 @@ impl Scanner {
             return Err(e);
         }
         if !self.options.limits.enabled() {
-            return self.reader.count_lines(crate::reader::Blank::Count);
+            let mut n = self.reader.count_lines(crate::reader::Blank::Count)?;
+            while self.next_file()? {
+                n += self.reader.count_lines(crate::reader::Blank::Count)?;
+            }
+            return Ok(n);
         }
         let mut n = 0;
         while self.advance()? {

@@ -26,6 +26,8 @@ errors! {
     NotAFile,
     // Lines that end with a carriage return alone.
     UnsupportedLineEnding,
+    // CSV files that are read as one table.
+    ColumnsDiffer,
     // Only between the engine and the Python package.
     RaggedRows,
     UnterminatedQuote,

@@ -28,10 +28,10 @@ inference (same as raw CSV); parse numerically after reading.
 ## CLI
 
 ```
-scanio <file> [options]                rows
-scanio stats <file> [options]          type, empty values, min, max, avg per column
-scanio freq <file> <column> [options]  how often each value occurs
-scanio top <file> <column> [options]   the 10 rows with the largest numbers
+scanio <file>... [options]                rows
+scanio stats <file>... [options]          type, empty values, min, max, avg per column
+scanio freq <file>... <column> [options]  how often each value occurs
+scanio top <file>... <column> [options]   the 10 rows with the largest numbers
 
   --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
                        OP is one of = != > >= < <=
@@ -52,6 +52,7 @@ Output streams as it's found — memory stays flat regardless of match count.
 ```bash
 scanio orders.csv --where "amount > 1000 AND status = paid" --columns id,amount
 scanio events.ndjson --count --where "level = error"
+scanio logs/*.ndjson --count --where "level = error"  # several files as one table
 scanio stats events.ndjson                       # start here with an unknown file
 ```
 
@@ -98,6 +99,7 @@ libscanio.scanArray(path, { where, asObjects: true });
 ## When NOT to use this
 
 - Transforming/rewriting a file (reshaping columns, joins across files) —
-  libscanio is read-only, one file at a time.
+  libscanio is read-only. The command reads several files as one table (CSV
+  files need the same columns); Python and Node.js take one file per call.
 - A file already small enough that `cat`/normal parsing is instant and the
   task isn't going to run repeatedly.

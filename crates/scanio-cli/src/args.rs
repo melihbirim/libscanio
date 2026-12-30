@@ -34,6 +34,8 @@ pub struct Args<'a> {
     pub command: Command,
     /// `-` is standard input.
     pub path: &'a [u8],
+    /// Files that go on where the first one ends.
+    pub more: Vec<&'a [u8]>,
     /// The column of `freq` and `top`.
     pub column: &'a [u8],
     pub predicates: Option<&'a [u8]>,
@@ -70,6 +72,8 @@ pub enum ArgError {
     GroupByConflict,
     MissingColumn,
     CommandConflict,
+    PipeWithFiles,
+    ValidateOneFile,
 }
 
 /// `None` if help was asked for.
@@ -123,15 +127,22 @@ pub fn parse<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<Args
             b"--invalid" => a.validate_output = ValidateOutput::Invalid,
             [b'-', _, ..] => return Err(ArgError::UnknownFlag),
             _ if a.path.is_empty() => a.path = arg,
-            _ if has_column && a.column.is_empty() => a.column = arg,
-            _ => return Err(ArgError::UnknownFlag),
+            _ => a.more.push(arg),
         }
     }
     if a.path.is_empty() {
         return Err(ArgError::MissingPath);
     }
-    if has_column && a.column.is_empty() {
-        return Err(ArgError::MissingColumn);
+    if has_column {
+        a.column = a.more.pop().filter(|c| !c.is_empty()).ok_or(ArgError::MissingColumn)?;
+    }
+    if !a.more.is_empty() {
+        if a.path == b"-" || a.more.contains(&&b"-"[..]) {
+            return Err(ArgError::PipeWithFiles);
+        }
+        if a.validate.is_some() {
+            return Err(ArgError::ValidateOneFile);
+        }
     }
     let other_output = a.count_only || a.validate.is_some() || group_by.is_some() || agg.is_some();
     if a.command != Command::Rows && (other_output || (a.columns.is_some() && a.command != Command::Top)) {
@@ -187,13 +198,17 @@ mod tests {
         assert_eq!(parse_text("stats -").unwrap().unwrap().command, Command::Stats);
         let file = parse_text("./stats --no-header").unwrap().unwrap();
         assert_eq!((file.command, file.path, file.no_header), (Command::Rows, &b"./stats"[..], true));
+        let several = parse_text("freq a b --not c level").unwrap().unwrap();
+        assert_eq!((several.path, several.more, several.column), (&b"a"[..], vec![&b"b"[..], b"c"], &b"level"[..]));
     }
 
     #[test]
     fn invalid_arguments() {
         for (text, want) in [
             ("", ArgError::MissingPath),
-            ("f g", ArgError::UnknownFlag),
+            ("f -", ArgError::PipeWithFiles),
+            ("- f --count", ArgError::PipeWithFiles),
+            ("f g --validate s", ArgError::ValidateOneFile),
             ("f --nope", ArgError::UnknownFlag),
             ("f --limit", ArgError::MissingValue),
             ("f --limit -1", ArgError::BadLimit),
@@ -210,7 +225,6 @@ mod tests {
             ("f --from xml", ArgError::UnknownFormat),
             ("stats", ArgError::MissingPath),
             ("top f", ArgError::MissingColumn),
-            ("stats f a", ArgError::UnknownFlag),
             ("freq f a --count", ArgError::CommandConflict),
             ("freq f a --columns b", ArgError::CommandConflict),
             ("top f a --group-by a --agg b", ArgError::CommandConflict),
