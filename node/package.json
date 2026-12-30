@@ -1,6 +1,6 @@
 {
   "name": "libscanio",
-  "version": "0.2.2",
+  "version": "1.0.0",
   "description": "Scan, filter and validate huge CSV, NDJSON and JSON files without loading them into memory. Streaming engine written in Rust",
   "main": "index.js",
   "files": [

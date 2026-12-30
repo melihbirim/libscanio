@@ -25,6 +25,8 @@ if __name__ == "__main__":
     node_package = json.loads((root / "node/package.json").read_text())
     tag = os.environ.get("RELEASE_TAG", "")
     version = check(python_project, node_package, tag)
+    if not (root / f"docs/releases/v{version}.md").is_file():
+        raise SystemExit(f"Write the release notes in docs/releases/v{version}.md first")
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a") as stream:
             stream.write(f"version={version}\n")

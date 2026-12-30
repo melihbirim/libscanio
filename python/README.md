@@ -6,7 +6,7 @@ Rust engine exposed through a CPython extension.
 ## Install
 
 ```sh
-pip install libscanio==0.2.2
+pip install libscanio==1.0.0
 ```
 
 Prebuilt wheels support CPython 3.10–3.14 on Linux x64/ARM64 (glibc 2.28+),
