@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
-use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
+use crate::reader::{is_blank, Blank, ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +23,7 @@ impl Default for NdjsonOptions {
     }
 }
 
-/// Reads one object at a time. The keys of the first object are the header, and
+/// Reads one object at a time. Lines with nothing but white space are skipped. The keys of the first object are the header, and
 /// that object is also the first row.
 pub struct NdjsonScanner {
     reader: ChunkReader,
@@ -56,7 +56,7 @@ impl NdjsonScanner {
         let first = next_record(&mut reader, is_array, &limits)?.ok_or(Error::EmptyFile)?;
         let first = reader.get(first);
         limits.check_json_fields(first)?;
-        let header = JsonHeader::from_object(first).map_err(|_| Error::InvalidJson)?;
+        let header = JsonHeader::from_object(first)?;
         let columns = header.names.len();
         Ok(NdjsonScanner {
             first: first.to_vec(),
@@ -70,6 +70,10 @@ impl NdjsonScanner {
             fields: JsonFields::default(),
             failed: None,
         })
+    }
+
+    pub(crate) fn into_header(self) -> JsonHeader {
+        self.header
     }
 
     pub fn header(&self) -> &[Vec<u8>] {
@@ -102,9 +106,7 @@ impl NdjsonScanner {
             None => &self.first,
         };
         self.limits.check_json_fields(line)?;
-        if !self.fields.read_in_order(line, &self.header, self.want) {
-            self.fields.read(line, &self.header, self.want).map_err(|_| Error::InvalidJson)?;
-        }
+        self.fields.read(line, &self.header, self.want)?;
         Ok(true)
     }
 
@@ -139,7 +141,7 @@ impl NdjsonScanner {
             n += 1;
         }
         if !self.is_array {
-            return Ok(n + self.reader.count_lines()?);
+            return Ok(n + self.reader.count_lines(Blank::Skip)?);
         }
         while self.reader.next_object(&self.limits)?.is_some() {
             n += 1;
@@ -150,9 +152,13 @@ impl NdjsonScanner {
 
 fn next_record(reader: &mut ChunkReader, is_array: bool, limits: &InputLimits) -> Result<Option<Record>> {
     if is_array {
-        reader.next_object(limits)
-    } else {
-        reader.next_line(limits)
+        return reader.next_object(limits);
+    }
+    loop {
+        match reader.next_line(limits)? {
+            Some(line) if is_blank(reader.get(line)) => {}
+            line => return Ok(line),
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Reading one JSON object into fields.
 //!
 //! [`JsonFields::read_in_order`] handles the common record, whose keys come in
-//! header order without escapes. [`JsonFields::read`] handles everything else.
+//! header order without escapes. [`JsonFields::read_any`] handles everything else.
 //!
 //! Members of nested objects are fields of their own, see [`JsonHeader`]. The
 //! reader is lenient on purpose: numbers are kept as text, unknown keys are
@@ -69,6 +69,10 @@ pub(crate) struct JsonHeader {
 
 impl JsonHeader {
     pub(crate) fn from_object(line: &[u8]) -> Result<JsonHeader> {
+        Self::parse(line).map_err(|_| Error::InvalidJson)
+    }
+
+    fn parse(line: &[u8]) -> Result<JsonHeader> {
         let mut b = HeaderBuilder::default();
         let (root, _) = b.object(line, object_start(line)?, 1, &mut Vec::new())?;
         let escaped = |k: &Vec<u8>| memchr2(b'"', b'\\', k).is_some();
@@ -151,10 +155,19 @@ impl JsonFields {
         Row::new(line, &self.decoded, &self.spans)
     }
 
-    /// Reads a record whose keys come in header order, without escapes. `false`
-    /// means the record is not like that, or is not valid: use [`JsonFields::read`].
+    /// Reads the first `want` columns of a record.
     #[inline]
-    pub(crate) fn read_in_order(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> bool {
+    pub(crate) fn read(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
+        if self.read_in_order(line, header, want) {
+            return Ok(());
+        }
+        self.read_any(line, header, want).map_err(|_| Error::InvalidJson)
+    }
+
+    /// Reads a record whose keys come in header order, without escapes. `false`
+    /// means the record is not like that, or is not valid.
+    #[inline]
+    fn read_in_order(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> bool {
         self.spans.clear();
         want <= header.plain && self.try_in_order(line, &header.steps[..want]).is_some()
     }
@@ -241,7 +254,7 @@ impl JsonFields {
     }
 
     /// Reads any record. A value without a column is checked and left out.
-    pub(crate) fn read(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
+    fn read_any(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
         self.decoded.clear();
         self.spans.clear();
         self.spans.resize(header.names.len(), Span::EMPTY);
@@ -508,9 +521,9 @@ mod tests {
     use super::*;
 
     fn read(header: &str, line: &str) -> Result<Vec<String>> {
-        let h = JsonHeader::from_object(header.as_bytes())?;
+        let h = JsonHeader::parse(header.as_bytes())?;
         let mut f = JsonFields::default();
-        f.read(line.as_bytes(), &h, h.names.len())?;
+        f.read_any(line.as_bytes(), &h, h.names.len())?;
         Ok(texts(&f, line))
     }
 

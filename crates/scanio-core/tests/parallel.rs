@@ -89,6 +89,7 @@ fn small_files() {
         (".csv", "a\n1\n2", 2),
         (".csv", "a\n", 0),
         (".csv", "a", 0),
+        (".csv", "[a],{b}\n1,2\n{3},4\n", 2),
         (".ndjson", "{\"a\":1}\n{\"a\":2}\n", 2),
         (".ndjson", "{\"a\":1}\n{\"a\":2}", 2),
         (".json", "[{\"a\":1},{\"a\":\"}\\\"{\"}]", 2),
@@ -101,6 +102,42 @@ fn small_files() {
             assert_eq!(parallel::scan_columns(&file, b',', &[], false, threads).unwrap().n_rows, want, "{text:?}");
         }
     }
+}
+
+#[test]
+fn blank_and_broken_json_lines_are_the_same_everywhere() {
+    let big = "{\"a\":1}\n".repeat(50_000);
+    for (text, want) in [
+        ("\n \t\r\n{\"a\":1}\n\n\r\n{\"a\":2}\n   ".to_string(), Ok(2)),
+        ("{\"a\":1}\n{\"a\":2\n{\"a\":3}\n".into(), Err(Error::InvalidJson)),
+        ("{\"a\":1}\nnull\n".into(), Err(Error::InvalidJson)),
+        ("\n\n \n".into(), Err(Error::EmptyFile)),
+        (format!("{big}\n{big}"), Ok(100_000)),
+        (format!("{big}{{\"a\"\n{big}"), Err(Error::InvalidJson)),
+    ] {
+        let file = TempFile::new(".ndjson", &text);
+        let all = [Predicate::new(0, Op::Neq, "x")];
+        let scan = || {
+            let mut q = Query::open(&file, QueryOptions::default())?;
+            let mut n = 0;
+            while q.advance()? {
+                n += 1;
+            }
+            Ok(n)
+        };
+        assert_eq!(scan(), want);
+        for threads in THREADS {
+            assert_eq!(parallel::count_rows_where(&file, b',', &all, false, threads), want);
+            assert_eq!(parallel::scan_columns(&file, b',', &[], false, threads).map(|c| c.n_rows), want);
+            // Lines are counted without looking at more than whether they are blank.
+            if want != Err(Error::InvalidJson) {
+                assert_eq!(parallel::count_rows(&file, threads), want);
+                assert_eq!(Query::open(&file, QueryOptions::default()).and_then(|mut q| q.count()), want);
+            }
+        }
+    }
+    let file = TempFile::new(".json", "[{\"a\":1},{\"a\" 2}]");
+    assert_eq!(parallel::count_rows_where(&file, b',', &[Predicate::new(0, Op::Neq, "x")], false, 1), Err(Error::InvalidJson));
 }
 
 #[test]
