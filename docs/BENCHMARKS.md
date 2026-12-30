@@ -79,6 +79,98 @@ The same rows with every value as text, one object per line.
 pandas is left out of this chart: next to its bars all others look the same. It
 was measured on its own right after the others, not in turns with them.
 
+## In the terminal: jq, qsv and DuckDB
+
+The `scanio` command against three other commands: same file, same question.
+Every tool gave the same answer; for `stats`, whose reports differ per tool, only
+the number of columns was compared.
+
+**Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.10 GHz), 15 GB RAM.
+**Versions:** jq 1.7, qsv 16.1.0 (`qsvlite`), DuckDB 2.0.1, `scanio` on the way to 1.0.
+**Data:** the 1M taxi rows from above. Best of 5 runs, of 2 for jq. The time is that of
+the whole command, with its start, and the file is in the disk cache.
+
+CSV, 425 MB:
+
+| question | scanio | qsv | qsv with index | DuckDB |
+|---|---|---|---|---|
+| count rows | 0.022 s | 0.624 s | **0.010 s** | 0.466 s |
+| first 10 rows | **0.003 s** | 0.541 s | 0.010 s | 0.215 s |
+| count where total_amount > 50 | **0.066 s** | – | – | 0.423 s |
+| 2 columns where cab_type = green | **0.167 s** | 0.614 s | 0.752 s | 0.441 s |
+| how often each pickup_ntaname occurs | **0.090 s** | 1.4 s | 0.282 s | 0.459 s |
+| average total_amount by cab_type | **0.090 s** | – | – | 0.468 s |
+| statistics of all 51 columns | **0.770 s** | 3.2 s | 0.827 s | 2.0 s |
+
+NDJSON, 1.4 GB:
+
+| question | scanio | jq | DuckDB |
+|---|---|---|---|
+| count rows | **0.071 s** | 16.0 s | 0.637 s |
+| first 10 rows | **0.004 s** | 0.006 s | 0.305 s |
+| count where total_amount > 50 | **0.283 s** | 17.2 s | 0.718 s |
+| 2 columns where cab_type = green | **0.608 s** | 17.8 s | 0.682 s |
+| how often each pickup_ntaname occurs | **0.305 s** | 20.9 s | 0.711 s |
+| average total_amount by cab_type | **0.361 s** | 18.8 s | 0.711 s |
+| statistics of all 51 columns | **1.2 s** | – | 1.6 s |
+
+Peak memory was below 35 MB for `scanio` and jq, and 80–353 MB for DuckDB. qsv
+was below 35 MB too, except for the text search with an index (1 GB).
+
+- A dash means that the tool has no short command for it, or that it was not measured.
+- Making the qsv index took 0.6–2.0 s, which is not in the table.
+- `qsv frequency` first examines every column and saves the result. That first run
+  took 25 s without an index and 9 s with one. The table has the later runs.
+- The reports of `qsv stats` and of DuckDB's `summarize` say more than those of
+  `scanio stats`, such as the standard deviation.
+- qsv 16.1.0 from crates.io did not compile. One line of its `json` command, which
+  is not used here, was removed.
+
+**When to take which:**
+
+- **jq** changes the shape of any JSON. `scanio` only reads records.
+- **qsv** has far more commands for CSV, such as joins, sorting and splitting, and its
+  index makes repeated work on one file fast.
+- **DuckDB** has all of SQL, joins and Parquet.
+- **scanio** answers a quick question about a large CSV or JSON file, or a pipe,
+  without SQL, an index or much memory.
+
+The commands, with `$F` as the file:
+
+```bash
+scanio $F --count
+qsv count $F
+jq -n 'reduce inputs as $x (0; . + 1)' $F
+duckdb -c "select count(*) from '$F'"
+
+scanio $F --limit 10
+qsv slice --len 10 $F
+jq -nc 'limit(10; inputs)' $F
+duckdb -c "select * from '$F' limit 10"
+
+scanio $F --where "total_amount > 50" --count
+jq -n 'reduce (inputs | select((.total_amount | tonumber) > 50)) as $x (0; . + 1)' $F
+duckdb -c "select count(*) from '$F' where total_amount::double > 50"
+
+scanio $F --where "cab_type = green" --columns trip_id,total_amount
+qsv search -s cab_type '^green$' $F | qsv select trip_id,total_amount
+jq -r 'select(.cab_type == "green") | [.trip_id, .total_amount] | @csv' $F
+duckdb -c "select trip_id, total_amount from '$F' where cab_type = 'green'"
+
+scanio freq $F pickup_ntaname
+qsv frequency -s pickup_ntaname -l 0 $F
+jq -nr 'reduce inputs as $x ({}; .[$x.pickup_ntaname // ""] += 1) | to_entries[] | [.key, .value] | @csv' $F
+duckdb -c "select pickup_ntaname, count(*) c from '$F' group by 1 order by c desc"
+
+scanio $F --group-by cab_type --agg total_amount
+jq -nr 'reduce inputs as $x ({}; .[$x.cab_type] |= [(.[0] // 0) + 1, (.[1] // 0) + ($x.total_amount | tonumber)]) | to_entries[] | [.key, .value[1] / .value[0]] | @csv' $F
+duckdb -c "select cab_type, avg(total_amount::double) from '$F' group by 1"
+
+scanio stats $F
+qsv stats --force $F
+duckdb -c "summarize select * from '$F'"
+```
+
 ## Converting to Parquet first
 
 libscanio does not read Parquet, the format the other engines are fastest on:
