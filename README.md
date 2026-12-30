@@ -57,6 +57,12 @@ CSV quoting follows RFC 4180 except quoted fields cannot contain a newline
 Rows with more or fewer fields than the header are handled: extras get a
 positional `colN` key, missing ones are absent.
 
+A broken CSV quote or a cut-off JSON record is an error everywhere but in a
+plain `count()`, which does not read the rows. Other mistakes in a JSON record,
+such as `{"a": 1, "c" 3}`, go unnoticed by `scan()`, `scan_array()` and
+`aggregate()` if they come after the last column those need; `validate()` finds
+them.
+
 ## Quickstart
 
 ```python
