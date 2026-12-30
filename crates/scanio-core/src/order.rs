@@ -66,10 +66,9 @@ impl Best {
 pub fn top_k(q: &mut Query, column: usize, k: usize, descending: bool) -> Result<Vec<(f64, OwnedRow)>> {
     let mut best = Best { entries: Vec::new(), k, descending };
     while q.advance()? {
-        let row = q.row();
-        if let Some(key) = row.get(column).and_then(parse_numeric) {
+        if let Some(key) = q.field(column).and_then(parse_numeric) {
             if best.accepts(key) {
-                let row = row.to_owned_row();
+                let row = q.row().to_owned_row();
                 best.insert(Entry { key, row });
             }
         }
@@ -88,16 +87,22 @@ pub fn top_k(q: &mut Query, column: usize, k: usize, descending: bool) -> Result
 pub fn order_by(q: &mut Query, column: usize, descending: bool) -> Result<Vec<OwnedRow>> {
     let mut rows = Vec::new();
     let mut keys = Vec::new();
+    // The text of the column where the rows do not have it.
+    let mut hidden: Vec<Vec<u8>> = Vec::new();
     while q.advance()? {
-        let row = q.row();
-        keys.push(row.get(column).and_then(parse_numeric));
+        let (row, field) = (q.row(), q.field(column));
+        keys.push(field.and_then(parse_numeric));
+        if row.len() <= column && field.is_some() {
+            hidden.push(field.unwrap_or_default().to_vec());
+        }
         rows.push(row.to_owned_row());
     }
+    let text = |i: usize| hidden.get(i).map(Vec::as_slice).or(rows[i].get(column)).unwrap_or_default();
 
     let goes_after = |a: usize, b: usize| {
         let order = match (keys[a], keys[b]) {
             (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            _ => rows[a].get(column).unwrap_or_default().cmp(rows[b].get(column).unwrap_or_default()),
+            _ => text(a).cmp(text(b)),
         };
         if descending { order.is_lt() } else { order.is_gt() }
     };

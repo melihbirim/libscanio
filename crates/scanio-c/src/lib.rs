@@ -417,7 +417,10 @@ pub unsafe extern "C" fn scanio_parallel_collect_columnar(
         let path = text(path, "path")?;
         let predicates = predicates(where_, n_where)?;
         let columns = path_from_bytes(path)
-            .and_then(|p| parallel::scan_columns(p, delimiter, &predicates, negate != 0, num_threads))
+            .and_then(|p| {
+                let options = QueryOptions { delimiter: Some(delimiter), predicates, negate: negate != 0, ..Default::default() };
+                parallel::scan_columns(p, &options, num_threads)
+            })
             .map_err(while_doing("parallel scan"))?;
         Ok(Box::into_raw(Box::new(columns)))
     })

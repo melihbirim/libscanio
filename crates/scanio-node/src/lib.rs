@@ -9,8 +9,8 @@ use napi::ValueType;
 use napi_derive::napi;
 use scanio_core as core;
 use scanio_core::{
-    last_column, parallel, parse_where, path_from_bytes, resolve_column, write_float, write_integer, write_json_string,
-    write_json_strings, Aggregate, BatchOptions, Error, Json, OwnedRow, Predicate, Query, QueryOptions, Validator,
+    describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer, write_json_string,
+    write_json_strings, Aggregate, BatchOptions, ColumnNames, Error, Json, OwnedRow, Predicate, Query, QueryOptions, Validator,
 };
 
 type Result<T> = napi::Result<T>;
@@ -20,8 +20,22 @@ fn fail(message: &str) -> napi::Error {
     napi::Error::from_reason(message)
 }
 
-fn scan_error(e: Error) -> napi::Error {
-    fail(e.name())
+fn scan_error(e: impl Into<Failed>) -> napi::Error {
+    fail(&e.into().0)
+}
+
+/// The message of a failed scan.
+struct Failed(String);
+
+impl From<Error> for Failed {
+    fn from(e: Error) -> Failed {
+        Failed(e.name().to_owned())
+    }
+}
+
+/// Names the columns if the scan failed because no record has one of them.
+fn named(extra: &[Vec<u8>]) -> impl Fn(Error) -> Failed + '_ {
+    |e| Failed(describe_error(e, extra))
 }
 
 // ---- Arguments ----
@@ -65,43 +79,40 @@ fn flag(v: Unknown, default: bool) -> Result<bool> {
 
 // ---- Shared by the queries ----
 
-fn read_header(path: &str) -> core::Result<Vec<Vec<u8>>> {
-    Ok(Query::open(path_from_bytes(path.as_bytes())?, QueryOptions::default())?.header().to_vec())
+fn column_names(path: &str) -> core::Result<ColumnNames> {
+    ColumnNames::open(path_from_bytes(path.as_bytes())?)
 }
 
 fn open(path: &str, options: QueryOptions) -> core::Result<Query> {
     Query::open(path_from_bytes(path.as_bytes())?, options)
 }
 
-fn predicates(header: &[Vec<u8>], text: Option<&str>) -> core::Result<Vec<Predicate>> {
-    text.map_or(Ok(Vec::new()), |t| parse_where(header, t.as_bytes()))
+fn predicates(names: &mut ColumnNames, text: Option<&str>) -> core::Result<Vec<Predicate>> {
+    text.map_or(Ok(Vec::new()), |t| parse_where(names, t.as_bytes()))
 }
 
 /// Column numbers from a JSON array of names.
-fn projection(header: &[Vec<u8>], names: Option<&str>) -> core::Result<Option<Vec<usize>>> {
-    let Some(names) = names.filter(|n| !n.is_empty()) else { return Ok(None) };
-    let json = Json::parse(names.as_bytes())?;
-    let names = json.as_array()?.iter().map(Json::as_str).collect::<core::Result<Vec<_>>>()?;
-    names.iter().map(|n| resolve_column(header, n.as_bytes())).collect::<core::Result<_>>().map(Some)
+fn projection(names: &mut ColumnNames, wanted: Option<&str>) -> core::Result<Option<Vec<usize>>> {
+    let Some(wanted) = wanted.filter(|n| !n.is_empty()) else { return Ok(None) };
+    let json = Json::parse(wanted.as_bytes())?;
+    let wanted = json.as_array()?.iter().map(Json::as_str).collect::<core::Result<Vec<_>>>()?;
+    wanted.iter().map(|n| names.resolve(n.as_bytes())).collect::<core::Result<_>>().map(Some)
 }
 
 /// Opens a query for `scan` and `scanArray`.
 fn open_projected(path: &str, condition: Option<&str>, columns: Option<&str>, limit: i64, negate: bool) -> core::Result<Query> {
-    let header = read_header(path)?;
-    let predicates = predicates(&header, condition)?;
-    let columns = projection(&header, columns)?;
+    let mut names = column_names(path)?;
+    let predicates = predicates(&mut names, condition)?;
+    let columns = projection(&mut names, columns)?;
     let limit = usize::try_from(limit).ok(); // negative: no limit
-    open(path, QueryOptions { predicates, columns, limit, negate, ..Default::default() })
+    open(path, QueryOptions { predicates, columns, limit, negate, extra_columns: names.extra(), ..Default::default() })
 }
 
 fn write_names(out: &mut Vec<u8>, q: &Query) {
-    match q.columns() {
-        Some(columns) => write_json_strings(out, columns.iter().map(|&c| q.header()[c].as_slice())),
-        None => write_json_strings(out, q.header().iter().map(Vec::as_slice)),
-    }
+    write_json_strings(out, q.names());
 }
 
-fn json(result: core::Result<Vec<u8>>) -> Result<String> {
+fn json(result: std::result::Result<Vec<u8>, Failed>) -> Result<String> {
     let bytes = result.map_err(scan_error)?;
     String::from_utf8(bytes).map_err(|_| fail("InvalidUtf8"))
 }
@@ -140,9 +151,9 @@ pub fn build_mode() -> &'static str {
 #[napi(catch_unwind)]
 pub fn schema_json(path: Unknown) -> Result<String> {
     let path = text(path, "schemaJson(path): path argument required")?;
-    json(read_header(&path).map(|header| {
+    json(column_names(&path).map_err(Failed::from).map(|names| {
         let mut out = Vec::new();
-        write_json_strings(&mut out, header.iter().map(Vec::as_slice));
+        write_json_strings(&mut out, names.header().iter().map(Vec::as_slice));
         out
     }))
 }
@@ -152,11 +163,13 @@ pub fn count_json(path: Unknown, condition: Unknown, negate: Unknown) -> Result<
     let path = text(path, "countJson(path): path argument required")?;
     let (condition, negate) = (optional_text(condition)?, flag(negate, false)?);
     let count = || {
-        let predicates = match &condition {
-            Some(c) => parse_where(&read_header(&path)?, c.as_bytes())?,
-            None => Vec::new(),
-        };
-        parallel::count_rows_where(path_from_bytes(path.as_bytes())?, b',', &predicates, negate, 0)
+        let mut options = QueryOptions { negate, ..Default::default() };
+        if let Some(c) = &condition {
+            let mut names = column_names(&path)?;
+            options.predicates = parse_where(&mut names, c.as_bytes())?;
+            options.extra_columns = names.extra();
+        }
+        parallel::count_rows_where(path_from_bytes(path.as_bytes())?, &options, 0).map_err(named(&options.extra_columns))
     };
     count().map(|n| n as i64).map_err(scan_error)
 }
@@ -167,12 +180,12 @@ pub fn aggregate_json(path: Unknown, column: Unknown, condition: Unknown) -> Res
     let column = text(column, "aggregateJson(path, column): column required")?;
     let condition = optional_text(condition)?;
     let run = || {
-        let header = read_header(&path)?;
-        let column = resolve_column(&header, column.as_bytes())?;
-        let predicates = predicates(&header, condition.as_deref())?;
+        let mut names = column_names(&path)?;
+        let column = names.resolve(column.as_bytes())?;
+        let predicates = predicates(&mut names, condition.as_deref())?;
         let stop_after_column = last_column(&predicates, [column]);
-        let mut q = open(&path, QueryOptions { predicates, stop_after_column, ..Default::default() })?;
-        let a = core::aggregate(&mut q, column)?;
+        let mut q = open(&path, QueryOptions { predicates, stop_after_column, extra_columns: names.extra(), ..Default::default() })?;
+        let a = core::aggregate(&mut q, column).map_err(named(&names.extra()))?;
         let mut out = vec![b'{'];
         write_aggregate(&mut out, &a);
         out.extend(format!(",\"has_values\":{}}}", a.count > 0).bytes());
@@ -188,17 +201,13 @@ pub fn group_by_json(path: Unknown, group_column: Unknown, agg_column: Unknown, 
     let agg_column = text(agg_column, "groupByJson(path, groupColumn, aggColumn): aggColumn required")?;
     let condition = optional_text(condition)?;
     let run = || {
-        let header = read_header(&path)?;
-        let group = resolve_column(&header, group_column.as_bytes())?;
-        let agg = resolve_column(&header, agg_column.as_bytes())?;
-        let groups = match &condition {
-            Some(c) => {
-                let predicates = parse_where(&header, c.as_bytes())?;
-                let mut q = open(&path, QueryOptions { predicates, ..Default::default() })?;
-                core::group_by(&mut q, group, agg)?
-            }
-            None => parallel::group_by(path_from_bytes(path.as_bytes())?, b',', group, agg, 0)?,
-        };
+        let mut names = column_names(&path)?;
+        let group = names.resolve(group_column.as_bytes())?;
+        let agg = names.resolve(agg_column.as_bytes())?;
+        let predicates = predicates(&mut names, condition.as_deref())?;
+        let options = QueryOptions { predicates, extra_columns: names.extra(), ..Default::default() };
+        let groups = parallel::group_by(path_from_bytes(path.as_bytes())?, &options, group, agg, 0)
+            .map_err(named(&options.extra_columns))?;
         let mut out = vec![b'{'];
         for (i, (key, a)) in groups.entries().iter().enumerate() {
             if i > 0 {
@@ -226,7 +235,7 @@ pub fn scan_array_json(path: Unknown, condition: Unknown, columns: Unknown, limi
         write_names(&mut out, &q);
         out.extend(b",\"rows\":[");
         let mut first = true;
-        while q.advance()? {
+        while q.advance().map_err(|e| named(q.extra_columns())(e))? {
             if !first {
                 out.push(b',');
             }
@@ -241,10 +250,10 @@ pub fn scan_array_json(path: Unknown, condition: Unknown, columns: Unknown, limi
 
 /// Opens an unprojected query and finds `column` in it.
 fn open_sorted(path: &str, column: &str, condition: Option<&str>) -> core::Result<(Query, usize)> {
-    let header = read_header(path)?;
-    let column = resolve_column(&header, column.as_bytes())?;
-    let predicates = predicates(&header, condition)?;
-    Ok((open(path, QueryOptions { predicates, ..Default::default() })?, column))
+    let mut names = column_names(path)?;
+    let column = names.resolve(column.as_bytes())?;
+    let predicates = predicates(&mut names, condition)?;
+    Ok((open(path, QueryOptions { predicates, extra_columns: names.extra(), ..Default::default() })?, column))
 }
 
 #[napi(catch_unwind)]
@@ -255,7 +264,7 @@ pub fn topk_json(path: Unknown, column: Unknown, k: Unknown, condition: Unknown,
     let (condition, descending) = (optional_text(condition)?, flag(descending, true)?);
     let run = || {
         let (mut q, column) = open_sorted(&path, &column, condition.as_deref())?;
-        let top = core::top_k(&mut q, column, k, descending)?;
+        let top = core::top_k(&mut q, column, k, descending).map_err(|e| named(q.extra_columns())(e))?;
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");
@@ -280,7 +289,7 @@ pub fn order_by_json(path: Unknown, column: Unknown, condition: Unknown, descend
     let (condition, descending) = (optional_text(condition)?, flag(descending, false)?);
     let run = || {
         let (mut q, column) = open_sorted(&path, &column, condition.as_deref())?;
-        let rows = core::order_by(&mut q, column, descending)?;
+        let rows = core::order_by(&mut q, column, descending).map_err(|e| named(q.extra_columns())(e))?;
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");
@@ -379,12 +388,16 @@ fn handle(v: Unknown, invalid: &str) -> Result<i64> {
 }
 
 /// The only element of a JSON array, without its brackets.
-fn unwrap_single(batch: core::Result<Option<Vec<u8>>>) -> Result<Option<String>> {
+fn unwrap_single(batch: std::result::Result<Option<Vec<u8>>, Failed>) -> Result<Option<String>> {
     batch_text(batch.map(|rows| rows.map(|r| r[1..r.len() - 1].to_vec())))
 }
 
-fn batch_text(batch: core::Result<Option<Vec<u8>>>) -> Result<Option<String>> {
+fn batch_text(batch: std::result::Result<Option<Vec<u8>>, Failed>) -> Result<Option<String>> {
     batch.map_err(scan_error)?.map(|b| json(Ok(b))).transpose()
+}
+
+fn read_rows(q: &mut Query, options: BatchOptions) -> std::result::Result<Option<Vec<u8>>, Failed> {
+    core::read_rows(q, options).map_err(|e| named(q.extra_columns())(e))
 }
 
 const ONE_ROW: BatchOptions = BatchOptions { max_rows: 1, target_bytes: usize::MAX };
@@ -412,14 +425,14 @@ pub fn open_scan(path: Unknown, condition: Unknown, columns: Unknown, limit: Unk
 pub fn next_row_json(id: Unknown) -> Result<Option<String>> {
     let id = handle(id, "nextRowJson(handle): invalid handle")?;
     let unknown = "nextRowJson(handle): unknown, already-closed, or concurrently-in-use handle";
-    unwrap_single(SCANS.with(id, unknown, |q| core::read_rows(q, ONE_ROW))?)
+    unwrap_single(SCANS.with(id, unknown, |q| read_rows(q, ONE_ROW))?)
 }
 
 #[napi(catch_unwind)]
 pub fn next_batch_json(id: Unknown, rows: Unknown, bytes: Unknown) -> Result<Option<String>> {
     let id = handle(id, "invalid handle")?;
     let options = batch_options(rows, bytes);
-    batch_text(SCANS.with(id, "unknown or busy handle", |q| options.map(|o| core::read_rows(q, o)))??)
+    batch_text(SCANS.with(id, "unknown or busy handle", |q| options.map(|o| read_rows(q, o)))??)
 }
 
 #[napi(catch_unwind)]
@@ -442,14 +455,14 @@ pub fn open_validator(path: Unknown, schema: Unknown) -> Result<Opened> {
 pub fn validator_next_json(id: Unknown) -> Result<Option<String>> {
     let id = handle(id, "validatorNextJson(handle): invalid handle")?;
     let unknown = "validatorNextJson(handle): unknown, already-closed, or concurrently-in-use handle";
-    unwrap_single(VALIDATORS.with(id, unknown, |v| core::read_validated_rows(v, ONE_ROW))?)
+    unwrap_single(VALIDATORS.with(id, unknown, |v| core::read_validated_rows(v, ONE_ROW).map_err(Failed::from))?)
 }
 
 #[napi(catch_unwind)]
 pub fn validator_batch_json(id: Unknown, rows: Unknown, bytes: Unknown) -> Result<Option<String>> {
     let id = handle(id, "invalid handle")?;
     let options = batch_options(rows, bytes);
-    batch_text(VALIDATORS.with(id, "unknown or busy handle", |v| options.map(|o| core::read_validated_rows(v, o)))??)
+    batch_text(VALIDATORS.with(id, "unknown or busy handle", |v| options.map(|o| core::read_validated_rows(v, o).map_err(Failed::from)))??)
 }
 
 #[napi(catch_unwind)]

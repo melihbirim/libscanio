@@ -723,6 +723,31 @@ with tempfile.TemporaryDirectory() as directory:
         check(f'nested {suffix}: group_by', list(libscanio.group_by(path, city, 'id')), ['London', 'Oslo', ''])
         check(f'nested {suffix}: topk', [r[city] for r in libscanio.topk(path, 'id', 2)], ['', 'Oslo'])
 
+# A column that is named works if any record has it. A typo is an error.
+with tempfile.TemporaryDirectory() as directory:
+    for suffix, text in [('ndjson', '\n'.join(nested)), ('json', '[' + ','.join(nested) + ']')]:
+        path = os.path.join(directory, 'late.' + suffix)
+        with open(path, 'w') as f:
+            f.write(text)
+        check(f'late column {suffix}: columns', list(libscanio.scan(path, columns=['id', 'new.x'])),
+              [{'id': '1', 'new.x': ''}, {'id': '2', 'new.x': ''}, {'id': '3', 'new.x': '1'}])
+        check(f'late column {suffix}: where', [list(r) for r in libscanio.scan(path, where='new.x = 1')],
+              [['id', 'user.name', 'user.address.city', 'tags']])
+        check(f'late column {suffix}: count', libscanio.count(path, where='new.x = 1'), 1)
+        for name, call in [('scan', lambda: list(libscanio.scan(path, columns=['usr.id']))),
+                           ('scan_array', lambda: libscanio.scan_array(path, where='usr.id = 1')),
+                           ('count', lambda: libscanio.count(path, where='usr.id = 1')),
+                           ('group_by', lambda: libscanio.group_by(path, 'usr.id', 'id')),
+                           ('topk', lambda: libscanio.topk(path, 'usr.id', 1)),
+                           ('order_by', lambda: libscanio.order_by(path, 'usr.id')),
+                           ('aggregate', lambda: libscanio.aggregate(path, 'usr.id'))]:
+            try:
+                call()
+                message = 'no error'
+            except libscanio.ScanError as e:
+                message = str(e)
+            check(f'late column {suffix}: typo in {name}', "'usr.id'" in message, True)
+
 # A column in a filter can have any name that has no operator in it.
 with tempfile.TemporaryDirectory() as directory:
     path = os.path.join(directory, 'names.csv')

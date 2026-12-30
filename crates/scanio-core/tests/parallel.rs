@@ -35,6 +35,10 @@ fn open(file: &TempFile, predicates: &[Predicate], negate: bool) -> Query {
     Query::open(file, QueryOptions { predicates: predicates.to_vec(), negate, ..Default::default() }).unwrap()
 }
 
+fn filter(predicates: &[Predicate], negate: bool) -> QueryOptions {
+    QueryOptions { predicates: predicates.to_vec(), negate, ..Default::default() }
+}
+
 #[test]
 fn counts_and_columns_match_a_sequential_scan() {
     for (suffix, text) in in_every_format(&HEADER, &big_table()) {
@@ -51,9 +55,9 @@ fn counts_and_columns_match_a_sequential_scan() {
                     want.push(strings(q.row()));
                 }
                 for threads in [1, 3] {
-                    let n = parallel::count_rows_where(&file, b',', &predicates, negate, threads);
+                    let n = parallel::count_rows_where(&file, &filter(&predicates, negate), threads);
                     assert_eq!(n, Ok(want.len()), "{suffix} {predicates:?} {negate} {threads}");
-                    let c = parallel::scan_columns(&file, b',', &predicates, negate, threads).unwrap();
+                    let c = parallel::scan_columns(&file, &filter(&predicates, negate), threads).unwrap();
                     assert_eq!(c.n_rows, want.len());
                     for (i, column) in c.columns.iter().enumerate() {
                         assert_eq!(column.offsets.len(), c.n_rows + 1);
@@ -73,7 +77,7 @@ fn groups_match_a_sequential_scan_to_the_last_bit() {
         let want = group_by(&mut open(&file, &[], false), 1, 2).unwrap().into_entries();
         assert!(want.len() > 1 && want.iter().any(|(_, a)| a.count > 0));
         for threads in THREADS {
-            let got = parallel::group_by(&file, b',', 1, 2, threads).unwrap().into_entries();
+            let got = parallel::group_by(&file, &QueryOptions::default(), 1, 2, threads).unwrap().into_entries();
             assert_eq!(got.len(), want.len(), "{suffix}");
             for ((k, a), (want_k, b)) in got.iter().zip(&want) {
                 assert_eq!((k, a.count, a.sum.to_bits(), a.min, a.max), (want_k, b.count, b.sum.to_bits(), b.min, b.max));
@@ -98,8 +102,8 @@ fn small_files() {
         let file = TempFile::new(suffix, text);
         for threads in THREADS {
             assert_eq!(parallel::count_rows(&file, threads), Ok(want), "{text:?}");
-            assert_eq!(parallel::count_rows_where(&file, b',', &[], true, threads), Ok(0), "{text:?}");
-            assert_eq!(parallel::scan_columns(&file, b',', &[], false, threads).unwrap().n_rows, want, "{text:?}");
+            assert_eq!(parallel::count_rows_where(&file, &filter(&[], true), threads), Ok(0), "{text:?}");
+            assert_eq!(parallel::scan_columns(&file, &filter(&[], false), threads).unwrap().n_rows, want, "{text:?}");
         }
     }
 }
@@ -127,8 +131,8 @@ fn blank_and_broken_json_lines_are_the_same_everywhere() {
         };
         assert_eq!(scan(), want);
         for threads in THREADS {
-            assert_eq!(parallel::count_rows_where(&file, b',', &all, false, threads), want);
-            assert_eq!(parallel::scan_columns(&file, b',', &[], false, threads).map(|c| c.n_rows), want);
+            assert_eq!(parallel::count_rows_where(&file, &filter(&all, false), threads), want);
+            assert_eq!(parallel::scan_columns(&file, &filter(&[], false), threads).map(|c| c.n_rows), want);
             // Lines are counted without looking at more than whether they are blank.
             if want != Err(Error::InvalidJson) {
                 assert_eq!(parallel::count_rows(&file, threads), want);
@@ -137,13 +141,35 @@ fn blank_and_broken_json_lines_are_the_same_everywhere() {
         }
     }
     let file = TempFile::new(".json", "[{\"a\":1},{\"a\" 2}]");
-    assert_eq!(parallel::count_rows_where(&file, b',', &[Predicate::new(0, Op::Neq, "x")], false, 1), Err(Error::InvalidJson));
+    assert_eq!(parallel::count_rows_where(&file, &filter(&[Predicate::new(0, Op::Neq, "x")], false), 1), Err(Error::InvalidJson));
+}
+
+#[test]
+fn columns_that_only_a_late_record_has() {
+    let line = "{\"a\":1}\n".repeat(60_000);
+    let text = format!("{line}{{\"a\":2,\"b\":{{\"c\":7}}}}\n{line}");
+    for suffix in [".ndjson", ".json"] {
+        let text = if suffix == ".json" { format!("[{}]", text.trim_end().replace('\n', ",")) } else { text.clone() };
+        let file = TempFile::new(suffix, &text);
+        let with = |name: &str| QueryOptions { extra_columns: vec![name.into()], ..filter(&[Predicate::new(1, Op::Eq, "7")], false) };
+        for threads in THREADS {
+            assert_eq!(parallel::count_rows_where(&file, &with("b.c"), threads), Ok(1));
+            assert_eq!(parallel::count_rows_where(&file, &with("b.d"), threads), Err(Error::UnknownColumn));
+            let c = parallel::scan_columns(&file, &with("b.c"), threads).unwrap();
+            assert_eq!((c.n_rows, c.columns.len(), &c.columns[0].data[..]), (1, 1, &b"2"[..]));
+            assert_eq!(parallel::scan_columns(&file, &with("b.d"), threads).err(), Some(Error::UnknownColumn));
+        }
+    }
+    let file = TempFile::new(".csv", "a\n1\n");
+    let options = QueryOptions { extra_columns: vec!["b".into()], ..filter(&[Predicate::new(1, Op::Eq, "7")], false) };
+    assert_eq!(parallel::count_rows_where(&file, &options, 1), Err(Error::UnknownColumn));
+    assert_eq!(parallel::scan_columns(&file, &options, 1).err(), Some(Error::UnknownColumn));
 }
 
 #[test]
 fn rows_of_the_wrong_length_keep_columns_aligned() {
     let file = TempFile::new(".csv", "a,b\n1\n2,x,extra\n3,y\n");
-    let c = parallel::scan_columns(&file, b',', &[], false, 1).unwrap();
+    let c = parallel::scan_columns(&file, &filter(&[], false), 1).unwrap();
     assert_eq!((c.n_rows, c.columns.len()), (3, 2));
     assert_eq!((&c.columns[0].data[..], &c.columns[0].offsets[..]), (&b"123"[..], &[0, 1, 2, 3][..]));
     assert_eq!((&c.columns[1].data[..], &c.columns[1].offsets[..]), (&b"xy"[..], &[0, 0, 1, 2][..]));
@@ -153,9 +179,9 @@ fn rows_of_the_wrong_length_keep_columns_aligned() {
 fn errors() {
     let empty = TempFile::new(".csv", "");
     assert_eq!(parallel::count_rows(&empty, 2), Err(Error::EmptyFile));
-    assert_eq!(parallel::scan_columns(&empty, b',', &[], false, 2).err(), Some(Error::EmptyFile));
+    assert_eq!(parallel::scan_columns(&empty, &filter(&[], false), 2).err(), Some(Error::EmptyFile));
     let torn = TempFile::new(".csv", "a,b\n1,\"x\n2,y\"\n");
     let any = [Predicate::new(1, Op::Eq, "x")];
-    assert_eq!(parallel::count_rows_where(&torn, b',', &any, false, 1), Err(Error::UnterminatedQuote));
-    assert_eq!(parallel::scan_columns(&torn, b',', &[], false, 1).err(), Some(Error::UnterminatedQuote));
+    assert_eq!(parallel::count_rows_where(&torn, &filter(&any, false), 1), Err(Error::UnterminatedQuote));
+    assert_eq!(parallel::scan_columns(&torn, &filter(&[], false), 1).err(), Some(Error::UnterminatedQuote));
 }

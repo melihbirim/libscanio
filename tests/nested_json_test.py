@@ -57,7 +57,54 @@ def same(got, want):   # objects and lists come back as their JSON text
     if isinstance(want, bool): return got == ('true' if want else 'false')
     if isinstance(want, (dict, list)): return json.loads(got) == want
     return got == str(want)
-directory = tempfile.TemporaryDirectory(); tmp = directory.name; n = 0; hits = 0; nested = 0
+def find(o, name):
+    """The values that `name` leads to, in file order."""
+    out = []
+    for k, v in o.items():
+        if k == name: out.append(v)
+        elif isinstance(v, dict) and name.startswith(k + '.'): out += find(v, name[len(k)+1:])
+    return out
+def outcome(f):
+    try: return f()
+    except s.ScanError as e: return str(e)
+def named_columns(r, p, recs, names, rows, ctx):
+    """Columns that the first record does not have."""
+    paths = {'.'.join(c) for x in recs for c in columns(x)} | {c.split('.')[0] for c in names} | {'nope', 'user.nope'}
+    extra = sorted(c for c in paths if c and c not in names)
+    a, b = r.choice(extra), r.choice(extra)
+    want = [[(find(x, c) or [''])[-1] for c in (a, b)] for x in recs]
+    want = [['' if v is None else v for v in row] for row in want]
+    missing = [c for c in dict.fromkeys((a, b)) if not any(find(x, c) for x in recs)]
+    known = r.choice([c for c in names if c] or [a])
+    got = outcome(lambda: [list(x) for x in s.scan_array(p, columns=[a, known, b])])
+    lazy = outcome(lambda: [list(x.values()) for x in s.scan(p, columns=[a])])
+    if missing:
+        assert isinstance(got, str) and 'UnknownColumn' in got and all(repr(c)[1:-1] in got or not c.isprintable() for c in missing), (ctx, got)
+        assert isinstance(lazy, str) == (a in missing), (ctx, lazy)
+        for f in (lambda: s.topk(p, missing[0], 2), lambda: s.order_by(p, missing[0]), lambda: s.aggregate(p, missing[0]),
+                  lambda: s.group_by(p, missing[0], a), lambda: s.group_by(p, a, missing[0])):
+            assert 'UnknownColumn' in str(outcome(f)), ctx
+        # A limit that stops the scan leaves nothing to check.
+        if len(recs) > 1: assert len(s.scan_array(p, columns=[a, b], limit=1)) == 1, ctx
+        return 1
+    assert len(got) == len(recs) == len(lazy), (ctx, got)
+    for g, l, w in zip(got, lazy, want):
+        assert same(g[0], w[0]) and same(g[2], w[1]) and same(l[0], w[0]), (ctx, a, b, g, w)
+    groups = {}
+    for g in got: groups[g[0]] = groups.get(g[0], 0) + 1
+    assert list(s.group_by(p, a, b)) == list(groups), ctx
+    # The other rows are the same as without the name, and do not have the column.
+    key = lambda row: tuple(row.values())
+    everything = [key(x) for x in s.scan(p)]
+    assert sorted(map(key, s.order_by(p, a))) == sorted(everything), ctx
+    if all(ch.isalnum() and ch.isascii() or ch in '._' for ch in a):
+        for w, f in ((f'{a} = 5', lambda v: v == '5'), (f'{a} != 5', lambda v: v != '5')):
+            keep = [f(g[0]) for g in got]
+            assert s.count(p, where=w) == sum(keep), (ctx, w)
+            assert [key(x) for x in s.scan(p, where=w)] == [x for x, k in zip(everything, keep) if k], (ctx, w)
+            assert [list(x) for x in s.scan_array(p, where=w)] == [x for x, k in zip(rows, keep) if k], (ctx, w)
+    return 0
+directory = tempfile.TemporaryDirectory(); found = unknown = 0; tmp = directory.name; n = 0; hits = 0; nested = 0
 for seed in range(lo, hi):
     r = random.Random(seed); first = obj(r); recs = [first] + [obj(r, 0, first) for _ in range(r.choice([0,3,30]))]
     cols = columns(first); names = ['.'.join(c) for c in cols]; nested += any(len(c) > 1 for c in cols)
@@ -73,6 +120,7 @@ for seed in range(lo, hi):
             assert len(row) == len(cols), ctx
             for g, c in zip(row, cols): assert same(g, cell(rec, c)), (ctx, g, c, cell(rec, c)); n += 1
         assert s.count(p) == len(recs), ctx
+        bad = named_columns(r, p, recs, names, rows, ctx); unknown += bad; found += not bad
         usable = [i for i, c in enumerate(names) if names.count(c) == 1 and all(ch.isalnum() and ch.isascii() or ch in '._' for ch in c) and c]
         if usable:
             i = r.choice(usable); name = names[i]
@@ -83,5 +131,5 @@ for seed in range(lo, hi):
             g = s.group_by(p, name, name); w = {}
             for row in rows: w[row[i]] = w.get(row[i], 0) + 1
             assert list(g) == list(w), ctx
-assert nested and hits
-print(f'{n} values in {2 * files} files match')
+assert nested and hits and found and unknown
+print(f'{n} values in {2 * files} files match, columns named in {found} and unknown in {unknown}')

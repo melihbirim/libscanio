@@ -36,7 +36,7 @@ impl Aggregate {
 pub fn aggregate(q: &mut Query, column: usize) -> Result<Aggregate> {
     let mut a = Aggregate::default();
     while q.advance()? {
-        if let Some(v) = q.row().get(column).and_then(parse_numeric) {
+        if let Some(v) = q.field(column).and_then(parse_numeric) {
             a.add(v);
         }
     }
@@ -82,10 +82,9 @@ impl Groups {
 pub fn group_by(q: &mut Query, group_column: usize, agg_column: usize) -> Result<Groups> {
     let mut groups = Groups::default();
     while q.advance()? {
-        let row = q.row();
-        let Some(key) = row.get(group_column) else { continue };
+        let Some(key) = q.field(group_column) else { continue };
         let i = groups.position(key);
-        if let Some(v) = row.get(agg_column).and_then(parse_numeric) {
+        if let Some(v) = q.field(agg_column).and_then(parse_numeric) {
             groups.add(i, v);
         }
     }

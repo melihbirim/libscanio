@@ -9,17 +9,20 @@ use crate::limits::InputLimits;
 use crate::reader::{is_blank, Blank, ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NdjsonOptions {
     pub limits: InputLimits,
     pub chunk_size: usize,
     /// Rows end after this column.
     pub stop_after_column: Option<usize>,
+    /// Columns to look for in every record although the first one lacks them.
+    /// Reading to the end without finding one is an `UnknownColumn` error.
+    pub extra_columns: Vec<Vec<u8>>,
 }
 
 impl Default for NdjsonOptions {
     fn default() -> Self {
-        NdjsonOptions { limits: InputLimits::UNLIMITED, chunk_size: DEFAULT_CHUNK_SIZE, stop_after_column: None }
+        NdjsonOptions { limits: InputLimits::UNLIMITED, chunk_size: DEFAULT_CHUNK_SIZE, stop_after_column: None, extra_columns: Vec::new() }
     }
 }
 
@@ -56,7 +59,8 @@ impl NdjsonScanner {
         let first = next_record(&mut reader, is_array, &limits)?.ok_or(Error::EmptyFile)?;
         let first = reader.get(first);
         limits.check_json_fields(first)?;
-        let header = JsonHeader::from_object(first)?;
+        let mut header = JsonHeader::from_object(first)?;
+        header.add_columns(&options.extra_columns);
         let columns = header.names.len();
         Ok(NdjsonScanner {
             first: first.to_vec(),
@@ -97,6 +101,9 @@ impl NdjsonScanner {
         if self.first_used {
             self.record = next_record(&mut self.reader, self.is_array, &self.limits)?;
             if self.record.is_none() {
+                if self.want > self.header.first && !self.fields.seen_all(&self.header) {
+                    return Err(Error::UnknownColumn);
+                }
                 return Ok(false);
             }
         }

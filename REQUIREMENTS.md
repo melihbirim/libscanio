@@ -9,7 +9,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 ### Before 1.0
 
 - [x] `group_by` without a filter is right on JSON files.
-- [ ] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
+- [x] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
 - [ ] NDJSON in `bench/compare.py`, against the same engines.
 - [x] Blank and broken NDJSON lines mean the same everywhere.
 - [ ] Every core for `topk`, for `scan_array` with chosen columns, and for the JSON queries that use one thread. `group_by` splits only the columns it needs.
@@ -52,6 +52,7 @@ Correctness first, then speed.
 - In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
+- A JSON column that the first record lacks can be named in a query. It is an `UnknownColumn` error at the end of the scan if no record has it. Zig knew only the columns of the first record.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
 - `GROUP BY` without a filter works on JSON. Zig read the JSON as CSV and returned wrong groups.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.

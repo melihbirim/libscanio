@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use args::{Args, OutputFormat, ValidateOutput, USAGE};
 use scanio_core::csv::write_field;
 use scanio_core::{
-    group_by, last_column, parallel, parse_where, path_from_bytes, resolve_column, write_float, write_integer,
-    write_json_string, Aggregate, Error, Query, QueryOptions, Row, Validator,
+    describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer, write_json_string,
+    Aggregate, ColumnNames, Error, Query, QueryOptions, Row, Validator,
 };
 
 const MAX_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
@@ -115,43 +115,53 @@ fn open(args: &Args, options: QueryOptions) -> Result<Query, Failure> {
         .map_err(|e| fail_path(1, "cannot open", args.path, e))
 }
 
+/// A column that no record has is a wrong request, although it takes a whole scan
+/// to find out.
+fn fail_scan(what: &str, e: Error, extra: &[Vec<u8>]) -> Failure {
+    fail(if e == Error::UnknownColumn { 2 } else { 1 }, format!("{what} failed: {}", describe_error(e, extra)))
+}
+
 fn run(args: &Args) -> Result<u8, Failure> {
     if let Some(schema) = args.validate {
         return validate(args, schema);
     }
     // Column names are needed before the options that use them can be built.
-    let header = open(args, QueryOptions::default())?.header().to_vec();
-    let predicates = parse_where(&header, args.predicates.unwrap_or_default())
+    let mut names = path_from_bytes(args.path)
+        .and_then(ColumnNames::open)
+        .map_err(|e| fail_path(1, "cannot open", args.path, e))?;
+    let predicates = parse_where(&mut names, args.predicates.unwrap_or_default())
         .map_err(|e| fail(2, format!("bad --where: {e}")))?;
     let mut options = QueryOptions { predicates, negate: args.negate, limit: args.limit, ..Default::default() };
 
     if let Some((group, agg)) = args.group_by {
-        return grouped(args, &header, group, agg, options);
+        return grouped(args, names, group, agg, options);
     }
     let mut out = Output::new();
     if args.count_only {
+        options.extra_columns = names.extra();
         let n = path_from_bytes(args.path)
-            .and_then(|p| parallel::count_rows_where(p, b',', &options.predicates, args.negate, 0))
-            .map_err(|e| fail(1, format!("scan failed: {e}")))?;
+            .and_then(|p| parallel::count_rows_where(p, &options, 0))
+            .map_err(|e| fail_scan("scan", e, &options.extra_columns))?;
         write_integer(&mut out.pending, n as u64);
         out.pending.push(b'\n');
         out.flush()?;
         return Ok(0);
     }
 
-    let mut names: Vec<&[u8]> = header.iter().map(Vec::as_slice).collect();
     if let Some(list) = args.columns {
         let columns = list
             .split(|&c| c == b',')
-            .map(|name| resolve_column(&header, trim(name)))
+            .map(|name| names.resolve(trim(name)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| fail(2, format!("bad --columns: {e}")))?;
-        names = columns.iter().map(|&c| header[c].as_slice()).collect();
         options.stop_after_column = last_column(&options.predicates, columns.iter().copied());
         options.columns = Some(columns);
     }
+    options.extra_columns = names.extra();
     let mut q = open(args, options)?;
-    while q.advance().map_err(|e| fail(1, format!("scan failed: {e}")))? {
+    let names: Vec<Vec<u8>> = q.names().into_iter().map(<[u8]>::to_vec).collect();
+    let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    while q.advance().map_err(|e| fail_scan("scan", e, q.extra_columns()))? {
         out.row(q.row(), &names, args.format)?;
     }
     out.flush()?;
@@ -166,17 +176,16 @@ fn trim(s: &[u8]) -> &[u8] {
     &s[start..end]
 }
 
-fn grouped(args: &Args, header: &[Vec<u8>], group: &[u8], agg: &[u8], options: QueryOptions) -> Result<u8, Failure> {
-    let column = |flag: &str, name: &[u8]| {
-        resolve_column(header, name).map_err(|_| fail(2, [b"unknown ", flag.as_bytes(), b" column: ", name].concat()))
+fn grouped(args: &Args, mut names: ColumnNames, group: &[u8], agg: &[u8], mut options: QueryOptions) -> Result<u8, Failure> {
+    let mut column = |flag: &str, name: &[u8]| {
+        names.resolve(name).map_err(|_| fail(2, [b"unknown ", flag.as_bytes(), b" column: ", name].concat()))
     };
     let (group_column, agg_column) = (column("--group-by", group)?, column("--agg", agg)?);
-    let groups = if args.predicates.is_none() {
-        path_from_bytes(args.path).and_then(|p| parallel::group_by(p, b',', group_column, agg_column, 0))
-    } else {
-        group_by(&mut open(args, options)?, group_column, agg_column)
-    };
-    let mut groups = groups.map_err(|e| fail(1, format!("group-by failed: {e}")))?.into_entries();
+    options.extra_columns = names.extra();
+    let mut groups = path_from_bytes(args.path)
+        .and_then(|p| parallel::group_by(p, &options, group_column, agg_column, 0))
+        .map_err(|e| fail_scan("group-by", e, &options.extra_columns))?
+        .into_entries();
     groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Output::new();

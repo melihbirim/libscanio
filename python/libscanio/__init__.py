@@ -85,11 +85,36 @@ def _json(value):
     return json.dumps(value).encode()
 
 
-def _resolve_column(names, name):
+class _Names:
+    """Column numbers by name.
+
+    A JSON record can have keys that the first one lacks, so there an unknown
+    name gets a number too. The engine looks for it in every record and raises
+    if none has it.
+    """
+
+    def __init__(self, path, names):
+        self.names = names
+        self.extra = []
+        self.json = path.endswith((b".ndjson", b".jsonl", b".json"))
+
+    def resolve(self, name):
+        known = self.names + self.extra
+        if name in known:
+            return known.index(name)
+        if not self.json or not name:
+            raise ScanError(f"unknown column: {name!r}")
+        self.extra.append(name)
+        return len(known)
+
+
+def _probe(path):
+    """The columns of the first record or the header."""
+    probe = _call("query_open", path, b"{}")
     try:
-        return names.index(name)
-    except ValueError:
-        raise ScanError(f"unknown column: {name!r}") from None
+        return _Names(path, _call("names", probe))
+    finally:
+        _call("close", probe)
 
 
 def _parse_where(names, where):
@@ -104,13 +129,13 @@ def _parse_where(names, where):
             values = [v.strip() for v in values.split(",") if v.strip()]
             if not values:
                 raise ScanError(f'invalid IN condition (no values): "{part}"')
-            predicates.append({"column": _resolve_column(names, col), "op": _OP_IN, "values": values})
+            predicates.append({"column": names.resolve(col), "op": _OP_IN, "values": values})
             continue
         match = cond_re.match(part)
         if not match:
             raise ScanError(f'invalid WHERE condition: "{part}"')
         col, op, value = match.groups()
-        predicates.append({"column": _resolve_column(names, col), "op": _OP_MAP[op], "value": value.strip()})
+        predicates.append({"column": names.resolve(col), "op": _OP_MAP[op], "value": value.strip()})
     return predicates
 
 
@@ -154,26 +179,35 @@ def scan(path, columns=None, where=None, limit=None, negate=False):
         _call("close", ctx)
 
 
-def _open_query(path, columns=None, where=None, limit=None, negate=False, *,
-                _scalar_column=None):
+def _open_query(path, columns=None, where=None, limit=None, negate=False):
     path = _path(path)
-    probe = _call("query_open", path, b"{}")
-    if not columns and not where and limit is None and not negate and _scalar_column is None:
-        return probe
-    try:
-        names = _call("names", probe)
-        indices = [_resolve_column(names, c) for c in columns] if columns else None
-        predicates = _parse_where(names, where) if where else []
-        needed = (indices or []) + [p["column"] for p in predicates]
-        if _scalar_column is not None:
-            needed.append(_resolve_column(names, _scalar_column))
-        options = {"columns": indices, "where": predicates,
-                   "limit": limit if limit is not None and limit >= 0 else None,
-                   "negate": bool(negate),
-                   "max_column": max(needed) if needed and (indices or _scalar_column is not None) else None}
-    finally:
-        _call("close", probe)
+    if not columns and not where and limit is None and not negate:
+        return _call("query_open", path, b"{}")
+    names = _probe(path)
+    indices = [names.resolve(c) for c in columns] if columns else None
+    predicates = _parse_where(names, where) if where else []
+    needed = (indices or []) + [p["column"] for p in predicates]
+    options = {"columns": indices, "where": predicates,
+               "limit": limit if limit is not None and limit >= 0 else None,
+               "negate": bool(negate),
+               "max_column": max(needed) if indices else None,
+               "extra_columns": names.extra}
     return _call("query_open", path, _json(options))
+
+
+def _open_for(path, wanted, where, stop=False):
+    """A query over all rows, and the numbers of the `wanted` columns.
+
+    With `stop`, columns after those and the filter's are not read.
+    """
+    path = _path(path)
+    names = _probe(path)
+    indices = [names.resolve(name) for name in wanted]
+    predicates = _parse_where(names, where) if where else []
+    options = {"where": predicates, "extra_columns": names.extra}
+    if stop:
+        options["max_column"] = max(indices + [p["column"] for p in predicates])
+    return _call("query_open", path, _json(options)), indices
 
 
 def scan_array(path, columns=None, where=None, limit=None, as_dict=False, negate=False):
@@ -220,20 +254,16 @@ def count(path, where=None, negate=False):
     p = _path(path)
     if where is None and not negate:
         return _call("count_rows_parallel", p)
-    probe = _call("query_open", p, b"{}")
-    try:
-        names = _call("names", probe)
-    finally:
-        _call("close", probe)
+    names = _probe(p)
     predicates = _parse_where(names, where) if where else []
-    return _call("count_rows_where_parallel", p, _json({"where": predicates, "negate": bool(negate)}))
+    return _call("count_rows_where_parallel", p, _json(
+        {"where": predicates, "negate": bool(negate), "extra_columns": names.extra}))
 
 
 def aggregate(path, column, where=None):
     """Compute count/sum/min/max/avg in one native pass, skipping non-numbers."""
-    ctx = _open_query(path, where=where, _scalar_column=column)
+    ctx, (index,) = _open_for(path, [column], where, stop=True)
     try:
-        index = _resolve_column(_call("names", ctx), column)
         return _call("aggregate", ctx, index)
     finally:
         _call("close", ctx)
@@ -245,17 +275,13 @@ def group_by(path, group_column, agg_column, where=None):
     v1: one group column, one aggregate column. CSV without a WHERE clause
     uses every core. NDJSON, JSON and any WHERE clause use one thread.
     """
-    p = _path(path)
-    probe = _call("query_open", p, b"{}")
-    try:
-        names = _call("names", probe)
-    finally:
-        _call("close", probe)
-    gcol = _resolve_column(names, group_column)
-    acol = _resolve_column(names, agg_column)
     if where is None:
-        return _call("group_by_parallel", p, gcol, acol)
-    ctx = _open_query(path, where=where)
+        p = _path(path)
+        names = _probe(p)
+        gcol, acol = names.resolve(group_column), names.resolve(agg_column)
+        if not names.extra:
+            return _call("group_by_parallel", p, gcol, acol)
+    ctx, (gcol, acol) = _open_for(path, [group_column, agg_column], where)
     try:
         return _call("group_by", ctx, gcol, acol)
     finally:
@@ -264,9 +290,8 @@ def group_by(path, group_column, agg_column, where=None):
 
 def topk(path, column, k, where=None, descending=True):
     """Top K numeric rows, best first; each dictionary includes its numeric _key."""
-    ctx = _open_query(path, where=where)
+    ctx, (index,) = _open_for(path, [column], where)
     try:
-        index = _resolve_column(_call("names", ctx), column)
         return _call("sort", ctx, index, k, descending, True)
     finally:
         _call("close", ctx)
@@ -274,9 +299,8 @@ def topk(path, column, k, where=None, descending=True):
 
 def order_by(path, column, where=None, descending=False):
     """Materialize matching rows and sort numerically, with string fallback."""
-    ctx = _open_query(path, where=where)
+    ctx, (index,) = _open_for(path, [column], where)
     try:
-        index = _resolve_column(_call("names", ctx), column)
         return _call("sort", ctx, index, 0, descending, False)
     finally:
         _call("close", ctx)
