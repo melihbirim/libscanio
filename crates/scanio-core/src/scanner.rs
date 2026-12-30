@@ -100,7 +100,7 @@ impl Scanner {
             return Err(e);
         }
         if !self.options.limits.enabled() {
-            return self.reader.count_lines();
+            return self.reader.count_lines(crate::reader::Blank::Count);
         }
         let mut n = 0;
         while self.advance()? {

@@ -11,7 +11,8 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] `group_by` without a filter is right on JSON files.
 - [ ] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
 - [ ] NDJSON in `bench/compare.py`, against the same engines.
-- [ ] Every core for `topk`, and for the JSON queries that use one thread.
+- [x] Blank and broken NDJSON lines mean the same everywhere.
+- [ ] Every core for `topk`, for `scan_array` with chosen columns, and for the JSON queries that use one thread. `group_by` splits only the columns it needs.
 - [ ] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
@@ -49,6 +50,8 @@ Correctness first, then speed.
 - A string that ends in a backslash inside a JSON list (`["C:\\"]`) is valid. Zig rejected the record.
 - When a JSON record has the same key twice, `scan_array` and a filtered `count` see both values, as `scan` does.
 - In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
+- Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
+- A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
 - `GROUP BY` without a filter works on JSON. Zig read the JSON as CSV and returned wrong groups.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.
@@ -57,4 +60,3 @@ Correctness first, then speed.
 ## Open questions
 
 - In the Node.js package, an argument of the wrong type (`where: 5`) is treated as missing. Kept as it was. Should it be an error?
-- Blank and broken NDJSON lines: `scan` stops with an error, `scan_array` and a filtered `count` skip them without a word, and a plain `count` counts them. Which one is right?

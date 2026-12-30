@@ -215,8 +215,8 @@ impl ChunkReader {
     }
 
     /// Consumes the rest of the input and counts its lines.
-    pub(crate) fn count_lines(&mut self) -> Result<usize> {
-        let mut lines = LineCount::default();
+    pub(crate) fn count_lines(&mut self, blank: Blank) -> Result<usize> {
+        let mut lines = LineCount::new(blank);
         loop {
             if self.pos >= self.len {
                 if self.eof {
@@ -234,24 +234,50 @@ impl ChunkReader {
     }
 }
 
+/// Whether lines with nothing but white space count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blank {
+    Count,
+    Skip,
+}
+
 /// Counts lines over a run of chunks. A last line without a newline counts.
-#[derive(Default)]
 pub(crate) struct LineCount {
-    newlines: usize,
+    blank: Blank,
+    lines: usize,
+    /// The current line has started, or, without blank lines, has text.
     unfinished: bool,
 }
 
 impl LineCount {
-    pub(crate) fn add(&mut self, data: &[u8]) {
-        if let Some(&last) = data.last() {
-            self.newlines += memchr::memchr_iter(b'\n', data).count();
+    pub(crate) fn new(blank: Blank) -> LineCount {
+        LineCount { blank, lines: 0, unfinished: false }
+    }
+
+    pub(crate) fn add(&mut self, mut data: &[u8]) {
+        let Some(&last) = data.last() else { return };
+        if self.blank == Blank::Count {
+            self.lines += memchr::memchr_iter(b'\n', data).count();
             self.unfinished = last != b'\n';
+            return;
         }
+        while let Some(n) = memchr(b'\n', data) {
+            self.lines += (self.unfinished || !is_blank(&data[..n])) as usize;
+            self.unfinished = false;
+            data = &data[n + 1..];
+        }
+        self.unfinished |= !is_blank(data);
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.newlines + self.unfinished as usize
+        self.lines + self.unfinished as usize
     }
+}
+
+/// Whether there is nothing but white space in `line`.
+#[inline]
+pub(crate) fn is_blank(line: &[u8]) -> bool {
+    line.iter().all(|c| matches!(c, b' ' | b'\t' | b'\r'))
 }
 
 /// The length of `line` without one trailing carriage return.

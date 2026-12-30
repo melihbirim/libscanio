@@ -143,6 +143,10 @@ empty and a value without a column is left out: a new key, or plain text where
 the first record has an object. An object where the first record has a plain
 value or `null` is kept as its JSON text.
 
+Blank lines in NDJSON are skipped. A line that is not a JSON object is an
+`InvalidJson` error, never a missing row. Only a plain `count()` does not notice:
+it counts lines without reading them.
+
 ## The rows a filter rejects
 
 `negate=True`/`negate: true`/`--not` returns the complement of a filter:
