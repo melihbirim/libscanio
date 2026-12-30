@@ -331,10 +331,10 @@ enum Layout {
 /// Which columns of a row are looked at.
 #[derive(Clone, Copy)]
 enum Need {
-    /// Up to this one, or all. Whatever is behind it is not read, so nothing
-    /// notices if it is broken.
+    /// Up to this one, or all. A JSON record that is broken behind it is only
+    /// an error if it does not end.
     UpTo(Option<usize>),
-    /// Up to this one, but a row that is broken behind it is still an error.
+    /// Up to this one, but a record that is broken behind it is an error.
     Checked(usize),
     /// Up to this one to decide about a row, and then all of it.
     AllAfter(usize),
@@ -393,9 +393,6 @@ impl<'a> Table<'a> {
                 let mut fields = Fields::default();
                 self.file.for_each_line(range, |line| {
                     fields.split(line, delimiter, &InputLimits::UNLIMITED, stop)?;
-                    if !matches!(need, Need::UpTo(_)) {
-                        fields.check_rest(line, delimiter)?;
-                    }
                     if accepts(&out, fields.row(line)) {
                         if let Need::AllAfter(_) = need {
                             fields.split_rest(line, delimiter)?;

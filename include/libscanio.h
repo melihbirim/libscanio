@@ -39,8 +39,8 @@ typedef struct {
      * anything else you'll read via the row). -1 = don't know / need
      * every column (safe default). Set this whenever you know the
      * bound: measured up to 3.6x faster on a low-selectivity WHERE over
-     * an early column, since trailing unneeded fields are never split
-     * at all. */
+     * an early column, since trailing unneeded fields are never split,
+     * only checked for a quote that does not end. */
     long long max_column;
     /* Non-zero returns the COMPLEMENT of `where`: every row the filter
      * REJECTS, rather than every row it accepts. This is the negation of
