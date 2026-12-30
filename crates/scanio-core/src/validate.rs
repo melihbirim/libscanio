@@ -11,6 +11,7 @@ use crate::number::parse_numeric;
 use crate::parallel;
 use crate::query::{Format, Query, QueryOptions};
 use crate::row::{OwnedRow, Row};
+use crate::where_clause::ColumnNames;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ColumnType {
@@ -104,12 +105,12 @@ struct Rule {
 }
 
 /// `{"column": {"type": "integer", "required": true, "min": 0, ...}, ...}`
-fn parse_schema(header: &[Vec<u8>], text: &[u8]) -> Result<Vec<Rule>> {
+fn parse_schema(names: &mut ColumnNames, text: &[u8]) -> Result<Vec<Rule>> {
     let Ok(Json::Object(columns)) = Json::parse(text) else { return Err(Error::BadSchema) };
     columns
         .into_iter()
         .map(|(name, spec)| {
-            let column = header.iter().position(|h| h == name.as_bytes()).ok_or(Error::UnknownColumn)?;
+            let column = names.resolve(name.as_bytes())?;
             let Json::Object(spec) = spec else { return Err(Error::BadSchema) };
             let mut rule = Rule { column, ..Default::default() };
             for (key, value) in spec {
@@ -300,9 +301,15 @@ fn datetime(t: &[u8]) -> Option<()> {
 pub(crate) struct Checker {
     n_columns: usize,
     rules: Vec<Rule>,
+    /// Columns that have rules, but are not in the first JSON record.
+    extra: Vec<Vec<u8>>,
 }
 
 impl Checker {
+    pub(crate) fn extra_columns(&self) -> &[Vec<u8>] {
+        &self.extra
+    }
+
     /// Replaces `errors` by what is wrong with `row`.
     #[inline]
     fn check(&self, row: Row<'_>, errors: &mut Vec<RowError>) {
@@ -419,8 +426,12 @@ impl Validator {
         Self::new(Query::from_bytes(bytes, format, QueryOptions::default())?, schema)
     }
 
-    fn new(query: Query, schema: &[u8]) -> Result<Validator> {
-        let checker = Checker { n_columns: query.header().len(), rules: parse_schema(query.header(), schema)? };
+    fn new(mut query: Query, schema: &[u8]) -> Result<Validator> {
+        let mut names = ColumnNames::new(query.header().to_vec(), query.format());
+        let rules = parse_schema(&mut names, schema)?;
+        let extra = names.extra();
+        query.add_columns(&extra)?;
+        let checker = Checker { n_columns: query.header().len(), rules, extra };
         Ok(Validator {
             query,
             checker,
@@ -438,8 +449,16 @@ impl Validator {
         Validator { threads, ..self }
     }
 
+    /// The names of the fields of each row. Columns that have rules but are not
+    /// in the first JSON record come last.
     pub fn header(&self) -> &[Vec<u8>] {
         self.query.header()
+    }
+
+    /// Those last columns. If no record has one of them, checking ends with an
+    /// `UnknownColumn` error, unless it stops before the end.
+    pub fn extra_columns(&self) -> &[Vec<u8>] {
+        self.checker.extra_columns()
     }
 
     /// Moves to the next row and checks it. `false` at the end.

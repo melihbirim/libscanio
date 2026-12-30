@@ -99,13 +99,19 @@ pub unsafe extern "C" fn scanio_python_validate(
     error: *mut c_char,
     error_len: usize,
 ) -> c_int {
-    guard(-1, error, error_len, || {
+    let mut v = None;
+    let opened = guard(-1, error, error_len, || {
         let (input, schema) = (bytes(input, input_len), bytes(schema, schema_len));
-        let mut v = match format {
+        v = Some(match format {
             0 => Validator::open(path_from_bytes(input)?, schema)?,
             1 => Validator::from_bytes(input, Format::Csv, schema)?,
             _ => Validator::from_bytes(input, Format::Ndjson, schema)?,
-        };
+        });
+        Ok(0)
+    });
+    let Some(mut v) = v else { return opened };
+    let extra = v.extra_columns().to_vec();
+    guard_named(-1, error, error_len, &extra, || {
         v.check_header_utf8()?;
         let header = v.header().to_vec();
         let mut interrupted = false;
@@ -527,8 +533,9 @@ pub unsafe extern "C" fn py_validator_name(v: *mut Validator, i: usize) -> Slice
 /// Like [`py_query_next`], for checked rows.
 #[no_mangle]
 pub unsafe extern "C" fn py_validator_next(v: *mut Validator, max_rows: usize, target: usize, context: *mut c_void, emit: Emit, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let v = &mut *v;
+    let v = &mut *v;
+    let extra = v.extra_columns().to_vec();
+    guard_named(-1, error, ERROR_BUFFER, &extra, || {
         let mut out = Emitter::new(context, emit);
         let mut size = 1;
         for i in 0..max_rows {
@@ -563,8 +570,10 @@ pub struct ReportStats {
 
 #[no_mangle]
 pub unsafe extern "C" fn py_validator_report(v: *mut Validator, max_errors: usize, out: *mut ReportStats, context: *mut c_void, emit: Emit, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let r = (*v).report(if max_errors == 0 { 100 } else { max_errors })?;
+    let v = &mut *v;
+    let extra = v.extra_columns().to_vec();
+    guard_named(-1, error, ERROR_BUFFER, &extra, || {
+        let r = v.report(if max_errors == 0 { 100 } else { max_errors })?;
         out.write(ReportStats {
             total: r.rows_total(),
             valid: r.rows_valid,
@@ -601,10 +610,16 @@ pub unsafe extern "C" fn py_import(
     out: *mut ImportStats,
     error: *mut c_char,
 ) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let s = core::validate_to_files(
-            &path_from_bytes(bytes(path, path_len))?,
-            bytes(schema, schema_len),
+    let mut v = None;
+    let opened = guard(-1, error, ERROR_BUFFER, || {
+        v = Some(Validator::open(path_from_bytes(bytes(path, path_len))?, bytes(schema, schema_len))?);
+        Ok(0)
+    });
+    let Some(mut v) = v else { return opened };
+    let extra = v.extra_columns().to_vec();
+    guard_named(-1, error, ERROR_BUFFER, &extra, || {
+        let s = core::write_to_files(
+            &mut v,
             &path_from_bytes(bytes(accepted, accepted_len))?,
             &path_from_bytes(bytes(rejected, rejected_len))?,
         )?;

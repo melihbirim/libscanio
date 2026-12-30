@@ -776,5 +776,39 @@ with tempfile.TemporaryDirectory() as directory:
             check(f'group_by {suffix} where={where}', {k: (g['count'], g['sum']) for k, g in groups.items()},
                   {'a': (2, 4.0), 'b': (1, 2.0)})
 
+# Rules can name such a column too, in every way to validate.
+with tempfile.TemporaryDirectory() as directory:
+    late = ['{"id":1}', '{"id":2,"user":{"mail":"a@b"}}', '{"id":3,"user":{"mail":"far too long"}}']
+    rule, typo = {'user.mail': {'max_len': 5}}, {'user.mial': {'max_len': 5}}
+    good, bad = os.path.join(directory, 'good'), os.path.join(directory, 'bad')
+    for suffix, text in [('ndjson', '\n'.join(late)), ('json', '[' + ','.join(late) + ']')]:
+        path = os.path.join(directory, 'rules.' + suffix)
+        with open(path, 'w') as f:
+            f.write(text)
+        report = libscanio.validate_report(path, rule)
+        check(f'late rule {suffix}: report', [(e.row, e.column_name, e.value) for e in report.errors], [(3, 'user.mail', 'far too long')])
+        check(f'late rule {suffix}: fast', libscanio.validate(path, rule), False)
+        check(f'late rule {suffix}: bytes', libscanio.validate(text.encode(), {'user.mail': {'max_len': 50}}, format=suffix), True)
+        check(f'late rule {suffix}: full', [r['values'] for r in libscanio.validate(path, rule, mode='full')], [['3', 'far too long']])
+        check(f'late rule {suffix}: iter', [(row, len(errors)) for row, errors in libscanio.validate_iter(path, rule)],
+              [({'id': '1', 'user.mail': ''}, 0), ({'id': '2', 'user.mail': 'a@b'}, 0), ({'id': '3', 'user.mail': 'far too long'}, 1)])
+        libscanio.validate_to_files(path, rule, good, bad)
+        with open(good, newline='') as f:
+            check(f'late rule {suffix}: accepted file', f.read(), 'id,user.mail\r\n1,\r\n2,a@b\r\n')
+        os.unlink(good), os.unlink(bad)
+        for name, call in [('validate', lambda: libscanio.validate(path, typo)),
+                           ('full', lambda: libscanio.validate(path, typo, mode='full')),
+                           ('report', lambda: libscanio.validate_report(path, typo)),
+                           ('iter', lambda: list(libscanio.validate_iter(path, typo))),
+                           ('batches', lambda: list(libscanio.validate_batches(path, typo))),
+                           ('to_files', lambda: libscanio.validate_to_files(path, typo, good, bad))]:
+            try:
+                call()
+                message = 'no error'
+            except libscanio.ScanError as e:
+                message = str(e)
+            check(f'late rule {suffix}: a typo in {name} is named', message.endswith("UnknownColumn: 'user.mial'") or message, True)
+        check(f'late rule {suffix}: a typo leaves no files', (os.path.exists(good), os.path.exists(bad)), (False, False))
+
 print(f"\n{passed}/{total} Python binding tests passed")
 sys.exit(0 if passed == total else 1)

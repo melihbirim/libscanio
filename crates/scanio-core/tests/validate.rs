@@ -280,3 +280,55 @@ fn every_number_of_threads_gives_the_same_result() {
         }
     }
 }
+
+#[test]
+fn rules_for_columns_that_the_first_record_lacks() {
+    let rows = 60_000;
+    let line = "{\"id\":1}\n".repeat(rows);
+    let text = format!("{line}{{\"id\":2,\"user\":{{\"mail\":\"a@b\"}}}}\n{{\"id\":3,\"user\":{{\"mail\":\"far too long\"}}}}\n{line}");
+    for suffix in [".ndjson", ".json"] {
+        let text = if suffix == ".json" { format!("[{}]", text.trim_end().replace('\n', ",")) } else { text.clone() };
+        let file = TempFile::new(suffix, &text);
+        let open = |schema: &str, threads| Validator::open(&file, schema.as_bytes()).unwrap().with_threads(threads);
+        for threads in [1, 2, 3, 8] {
+            let r = open(r#"{"user.mail":{"max_len":5}}"#, threads).report(10).unwrap();
+            assert_eq!((r.rows_total(), r.rows_invalid, r.errors.len()), (2 * rows as u64 + 2, 1, 1));
+            assert_eq!((r.errors[0].row, &r.errors[0].value[..]), (rows as u64 + 2, &b"far too long"[..]));
+            assert_eq!(r.errors[0].error.column_name(&r.header), b"user.mail");
+            let r = open(r#"{"user.mail":{"required":true}}"#, threads).report(10).unwrap();
+            assert_eq!((r.rows_valid, r.rows_invalid), (2, 2 * rows as u64));
+            // No record has it, so the rule never ran. An invalid row that ends
+            // the search comes first.
+            let typo = r#"{"user.mial":{"max_len":5}}"#;
+            assert_eq!(open(typo, threads).report(10).err(), Some(Error::UnknownColumn));
+            for full in [false, true] {
+                assert_eq!(open(typo, threads).write_outcome(&mut Vec::new(), full), Err(Error::UnknownColumn));
+            }
+            let mut out = Vec::new();
+            open(r#"{"user.mial":{"required":true}}"#, threads).write_outcome(&mut out, false).unwrap();
+            assert_eq!(out, b"false");
+        }
+    }
+}
+
+#[test]
+fn rows_have_the_columns_that_only_the_rules_name() {
+    let text = "{\"id\":1}\n{\"id\":2,\"x\":\"y,z\",\"w\":0}\n{\"x\":\"long\"}\n";
+    let schema = r#"{"x":{"max_len":3},"id":{"required":true}}"#;
+    let mut v = open(text, Ndjson, schema);
+    assert_eq!((v.header().to_vec(), v.extra_columns().to_vec()), (vec![b"id".to_vec(), b"x".to_vec()], vec![b"x".to_vec()]));
+    let mut rows = Vec::new();
+    while v.advance().unwrap() {
+        rows.push((strings(v.row()), v.errors().len()));
+    }
+    assert_eq!(rows, [(vec!["1".into(), "".into()], 0), (vec!["2".into(), "y,z".into()], 0), (vec!["".into(), "long".into()], 2)]);
+
+    let file = TempFile::new(".ndjson", text);
+    let (good, bad) = (file.0.with_extension("good"), file.0.with_extension("bad"));
+    validate_to_files(&file.0, schema.as_bytes(), &good, &bad).unwrap();
+    assert_eq!(std::fs::read_to_string(&good).unwrap(), "id,x\r\n1,\r\n2,\"y,z\"\r\n");
+    std::fs::remove_file(&good).unwrap();
+    std::fs::remove_file(&bad).unwrap();
+    assert_eq!(validate_to_files(&file.0, br#"{"nope":{}}"#, &good, &bad).err(), Some(Error::UnknownColumn));
+    assert!(!good.exists() && !bad.exists());
+}

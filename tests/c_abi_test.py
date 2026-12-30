@@ -192,6 +192,17 @@ class CAbi(unittest.TestCase):
         self.assertIsNone(lib.scanio_validate(path, b'{"nope":{}}', 100))
         self.assertIn(b"UnknownColumn", last_error())
 
+    def test_rules_for_columns_that_the_first_record_lacks(self):
+        path = self.file("late.ndjson", '{"id":1}\n{"id":2,"mail":"far too long"}\n')
+        v = lib.scanio_validate(path, b'{"mail":{"max_len":5}}', 100)
+        report = json.loads(lib.scanio_validate_json(v))
+        lib.scanio_validate_free(v)
+        self.assertEqual(report["errors"], [{"row": 2, "column": 1, "column_name": "mail", "rule": "too_long", "value": "far too long"}])
+        self.assertIsNone(lib.scanio_validate(path, b'{"mial":{}}', 100))
+        self.assertIn(b"UnknownColumn: 'mial'", last_error())
+        self.assertIsNone(lib.scanio_validate(path, b'{"mi\\u0000al":{}}', 100))
+        self.assertIn(b"UnknownColumn: 'mi\\0al'", last_error())
+
     def test_streaming_validator(self):
         v = self.validator(self.file("v.csv", "id,amount\n1,10\nx,20\n3,30\n"))
         fields, n = ctypes.POINTER(ctypes.c_char_p)(), ctypes.c_size_t()

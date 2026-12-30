@@ -25,7 +25,7 @@ thread_local! {
 }
 
 fn set_error(message: &str) {
-    LAST_ERROR.with(|e| *e.borrow_mut() = CString::new(message).ok());
+    LAST_ERROR.with(|e| *e.borrow_mut() = CString::new(message.replace("\0", "\\0")).ok());
 }
 
 /// Runs `f` and turns an error or a panic into a message and `failed`.
@@ -43,6 +43,12 @@ fn guard<T>(failed: T, f: impl FnOnce() -> Result<T, String>) -> T {
 /// Adds what was being done to an error name.
 fn while_doing(what: &str) -> impl Fn(Error) -> String + '_ {
     move |e| format!("{what} failed: {e}")
+}
+
+/// Like [`while_doing`], for a check that can fail because no record has one of
+/// these columns.
+fn while_checking<'a>(what: &'a str, extra: &'a [Vec<u8>]) -> impl Fn(Error) -> String + 'a {
+    move |e| format!("{what} failed: {}", core::describe_error(e, extra))
 }
 
 unsafe fn handle<'a, T>(p: *mut T, what: &str) -> Result<&'a mut T, String> {
@@ -475,10 +481,9 @@ pub struct ValidationReport {
 pub unsafe extern "C" fn scanio_validate(path: *const c_char, schema: *const c_char, errors: usize) -> *mut ValidationReport {
     guard(ptr::null_mut(), || {
         let (path, schema) = (text(path, "path")?, text(schema, "schema_json")?);
-        let report = path_from_bytes(path)
-            .and_then(|p| Validator::open(p, schema))
-            .and_then(|mut v| v.report(max_errors(errors)))
-            .map_err(while_doing("validate"))?;
+        let mut v = path_from_bytes(path).and_then(|p| Validator::open(p, schema)).map_err(while_doing("validate"))?;
+        let extra = v.extra_columns().to_vec();
+        let report = v.report(max_errors(errors)).map_err(while_checking("validate", &extra))?;
         let mut json = Vec::new();
         report.write_json(&mut json);
         Ok(Box::into_raw(Box::new(ValidationReport { json: c_string(json) })))
@@ -539,7 +544,8 @@ pub unsafe extern "C" fn scanio_validator_next(
 ) -> c_int {
     guard(-1, || {
         let v = handle(v, "validator")?;
-        if !v.validator.advance().map_err(while_doing("validate"))? {
+        let more = v.validator.advance();
+        if !more.map_err(while_checking("validate", v.validator.extra_columns()))? {
             return Ok(0);
         }
         v.row.set_row(v.validator.row());
@@ -597,10 +603,10 @@ pub unsafe extern "C" fn scanio_validate_to_files(
         let arguments = || Ok::<_, String>((text(path, "")?, text(schema, "")?, text(accepted, "")?, text(rejected, "")?, handle(out, "")?));
         let (path, schema, accepted, rejected, out) =
             arguments().map_err(|_| "validate_to_files requires input, schema, two outputs and stats".to_string())?;
-        let run = || {
-            core::validate_to_files(&path_from_bytes(path)?, schema, &path_from_bytes(accepted)?, &path_from_bytes(rejected)?)
-        };
-        let s = run().map_err(while_doing("validate_to_files"))?;
+        let mut v = path_from_bytes(path).and_then(|p| Validator::open(p, schema)).map_err(while_doing("validate_to_files"))?;
+        let extra = v.extra_columns().to_vec();
+        let mut run = || core::write_to_files(&mut v, &path_from_bytes(accepted)?, &path_from_bytes(rejected)?);
+        let s = run().map_err(while_checking("validate_to_files", &extra))?;
         *out = CImportStats {
             rows_total: s.rows_total,
             rows_valid: s.rows_valid,
@@ -635,7 +641,9 @@ pub unsafe extern "C" fn scanio_validate_outcome(
             _ => return Err("invalid validation options".into()),
         };
         let mut json = Vec::new();
-        validator.and_then(|mut v| v.write_outcome(&mut json, full == 1)).map_err(while_doing("validate"))?;
+        let mut v = validator.map_err(while_doing("validate"))?;
+        let extra = v.extra_columns().to_vec();
+        v.write_outcome(&mut json, full == 1).map_err(while_checking("validate", &extra))?;
         Ok(c_string(json).into_raw())
     })
 }
@@ -658,13 +666,13 @@ unsafe fn next_batch<T>(
     source: *mut T,
     null_handle: &str,
     out: *mut *mut Batch,
-    read: impl FnOnce(&mut T) -> core::Result<Option<Vec<u8>>>,
+    read: impl FnOnce(&mut T) -> Result<Option<Vec<u8>>, String>,
 ) -> c_int {
     guard(-1, || {
         put(out, ptr::null_mut());
         let source = handle(source, null_handle)?;
         let out = handle(out, "batch output")?;
-        let Some(json) = read(source).map_err(while_doing("batch"))? else { return Ok(0) };
+        let Some(json) = read(source)? else { return Ok(0) };
         *out = Box::into_raw(Box::new(Batch { json }));
         Ok(1)
     })
@@ -673,13 +681,15 @@ unsafe fn next_batch<T>(
 #[no_mangle]
 pub unsafe extern "C" fn scanio_next_batch(scanner: *mut Scanner, max_rows: usize, target_bytes: usize, out: *mut *mut Batch) -> c_int {
     let options = core::BatchOptions { max_rows, target_bytes };
-    next_batch(scanner, "scanner", out, |s| core::read_rows(&mut s.query, options))
+    next_batch(scanner, "scanner", out, |s| core::read_rows(&mut s.query, options).map_err(while_doing("batch")))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn scanio_validator_next_batch(v: *mut CValidator, max_rows: usize, target_bytes: usize, out: *mut *mut Batch) -> c_int {
     let options = core::BatchOptions { max_rows, target_bytes };
-    next_batch(v, "validator", out, |v| core::read_validated_rows(&mut v.validator, options))
+    next_batch(v, "validator", out, |v| {
+        core::read_validated_rows(&mut v.validator, options).map_err(while_checking("batch", v.validator.extra_columns()))
+    })
 }
 
 #[no_mangle]

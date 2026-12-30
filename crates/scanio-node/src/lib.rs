@@ -311,7 +311,9 @@ pub fn validate_json(path: Unknown, schema: Unknown, max_errors: Unknown) -> Res
     let schema = text(schema, "validateJson(path, schema): schema required")?;
     let max_errors = usize::try_from(int(max_errors, 100)?).ok().filter(|&n| n > 0).unwrap_or(100);
     let run = || {
-        let report = Validator::open(path_from_bytes(path.as_bytes())?, schema.as_bytes())?.report(max_errors)?;
+        let mut v = Validator::open(path_from_bytes(path.as_bytes())?, schema.as_bytes())?;
+        let extra = v.extra_columns().to_vec();
+        let report = v.report(max_errors).map_err(named(&extra))?;
         let mut out = Vec::new();
         report.write_json(&mut out);
         Ok(out)
@@ -326,12 +328,10 @@ pub fn validate_to_files(path: Unknown, schema: Unknown, accepted: Unknown, reje
     let accepted = text(accepted, "accepted path required")?;
     let rejected = text(rejected, "rejected path required")?;
     let run = || {
-        core::validate_to_files(
-            &path_from_bytes(path.as_bytes())?,
-            schema.as_bytes(),
-            &path_from_bytes(accepted.as_bytes())?,
-            &path_from_bytes(rejected.as_bytes())?,
-        )
+        let mut v = Validator::open(path_from_bytes(path.as_bytes())?, schema.as_bytes())?;
+        let extra = v.extra_columns().to_vec();
+        let (accepted, rejected) = (path_from_bytes(accepted.as_bytes())?, path_from_bytes(rejected.as_bytes())?);
+        core::write_to_files(&mut v, &accepted, &rejected).map_err(named(&extra))
     };
     let s = run().map_err(scan_error)?;
     Ok(format!(
@@ -456,18 +456,22 @@ pub fn open_validator(path: Unknown, schema: Unknown) -> Result<Opened> {
     Ok(Opened { names_json: json(Ok(names))?, handle: VALIDATORS.insert(v) })
 }
 
+fn read_checked(v: &mut Validator, options: BatchOptions) -> std::result::Result<Option<Vec<u8>>, Failed> {
+    core::read_validated_rows(v, options).map_err(named(v.extra_columns()))
+}
+
 #[napi(catch_unwind)]
 pub fn validator_next_json(id: Unknown) -> Result<Option<String>> {
     let id = handle(id, "validatorNextJson(handle): invalid handle")?;
     let unknown = "validatorNextJson(handle): unknown, already-closed, or concurrently-in-use handle";
-    unwrap_single(VALIDATORS.with(id, unknown, |v| core::read_validated_rows(v, ONE_ROW).map_err(Failed::from))?)
+    unwrap_single(VALIDATORS.with(id, unknown, |v| read_checked(v, ONE_ROW))?)
 }
 
 #[napi(catch_unwind)]
 pub fn validator_batch_json(id: Unknown, rows: Unknown, bytes: Unknown) -> Result<Option<String>> {
     let id = handle(id, "invalid handle")?;
     let options = batch_options(rows, bytes);
-    batch_text(VALIDATORS.with(id, "unknown or busy handle", |v| options.map(|o| core::read_validated_rows(v, o).map_err(Failed::from)))??)
+    batch_text(VALIDATORS.with(id, "unknown or busy handle", |v| options.map(|o| read_checked(v, o)))??)
 }
 
 #[napi(catch_unwind)]

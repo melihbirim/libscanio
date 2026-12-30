@@ -76,6 +76,13 @@ impl NdjsonScanner {
         })
     }
 
+    /// Adds columns like [`NdjsonOptions::extra_columns`]. Only before the first
+    /// row.
+    pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
+        self.header.add_columns(names);
+        self.want = self.header.names.len();
+    }
+
     pub(crate) fn into_header(self) -> JsonHeader {
         self.header
     }

@@ -217,6 +217,25 @@ impl Query {
         }
     }
 
+    /// Makes columns that the first JSON record lacks part of every row. Only
+    /// before the first row. If no record has one of them, reading ends with an
+    /// `UnknownColumn` error.
+    pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) -> Result<()> {
+        match &mut self.source {
+            Source::Csv(_) if !names.is_empty() => return Err(Error::UnknownColumn),
+            Source::Csv(_) => {}
+            Source::Ndjson(s) => s.add_columns(names),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn format(&self) -> Format {
+        match &self.source {
+            Source::Csv(_) => Format::Csv,
+            Source::Ndjson(_) => Format::Ndjson,
+        }
+    }
+
     /// The first column called `name`.
     pub fn column_index(&self, name: &[u8]) -> Option<usize> {
         self.header().iter().position(|h| h == name)
