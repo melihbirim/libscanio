@@ -65,6 +65,13 @@ jobs:
       - name: Command line test
         run: python tests/cli_test.py
 
+      - name: Playground build and test
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add wasm32-wasip1
+          scripts/build-playground.sh
+          node tests/playground_test.mjs
+
       - name: Batch API benchmark smoke (gate on correctness)
         run: |
           python bench/batches.py --rows 2000 --reps 1 --json batch-results.json

@@ -23,6 +23,7 @@ Read `REQUIREMENTS.md` first: it holds the current priority, the decisions alrea
 | `crates/scanio-cli` | The `scanio` command |
 | `include/libscanio.h` | C header, written by hand |
 | `python/`, `node/`, `mcp/` | Packages built on the crates above |
+| `web/` | The browser playground: a page around the `scanio` command as WebAssembly |
 | `tests/` | Differential tests against independent engines |
 | `bench/` | Benchmarks |
 
@@ -38,3 +39,9 @@ python3 tests/cli_test.py        # the command, against a model in Python
 (cd python && python3 setup.py build_ext --inplace) && python3 python/tests/test_scan.py
 (cd node && npm run build && npm test)
 ```
+
+## Playground
+
+- `rustup target add wasm32-wasip1`, then `scripts/build-playground.sh` writes the page to `target/playground`. `node tests/playground_test.mjs` compares it with the native command.
+- `web/_headers` lets the page fetch nothing but its own files. Keep it that way: the page promises that data is not uploaded.
+- Deploy only when asked: `npx wrangler pages deploy target/playground --project-name libscanio --branch main` (Cloudflare Pages, `libscanio.pages.dev`).

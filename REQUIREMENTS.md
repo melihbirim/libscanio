@@ -54,6 +54,16 @@ Chosen while building it:
 
 Not planned: joins, splitting files, a query language.
 
+## The browser playground
+
+To try libscanio without installing it. In `web/`, on Cloudflare Pages.
+
+- It runs the `scanio` command itself, as WebAssembly, so its output is that of the installed one. What you type is the command to run at home.
+- A file is read from the disk piece by piece, so its size does not matter. Nothing is uploaded, and the page's headers allow no other connection.
+- One thread. That needs no shared memory, so it works in every current browser and on phones. More threads would need a pool of workers, as csvql's playground has: only if people ask for it.
+- The samples, 1M orders as CSV and as nested NDJSON, are generated in the browser.
+- A result over 1 GB is an error, because the page has to hold it for the download.
+
 ## The rewrite in Rust
 
 Correctness first, then speed.

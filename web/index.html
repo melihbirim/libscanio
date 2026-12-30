@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libscanio playground: query CSV and JSON files in your browser</title>
+<meta name="description" content="Drop a CSV or JSON file and filter, count, group or validate it with the scanio command. It runs in your browser: nothing is uploaded, nothing to install.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img src="favicon.svg" alt="" width="26" height="26"><span class="name">libscanio</span><span class="muted small">playground</span></a>
+  <nav>
+    <a href="https://github.com/melihbirim/libscanio#readme">Docs</a>
+    <a href="https://github.com/melihbirim/libscanio">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Query CSV and JSON files in your browser</h1>
+    <p>This is the real <code>scanio</code> command, running on your device. <strong>Your data is never uploaded</strong>, and large files are fine: they are read in small pieces.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="data-h">
+    <h2 id="data-h">Data</h2>
+    <div class="sources">
+      <button id="drop" class="source drop" type="button"><strong>Drop a file here</strong><span>or choose one: CSV, NDJSON or JSON</span></button>
+      <button id="sample-csv" class="source" type="button" disabled><strong>Sample CSV</strong><span>1,000,000 orders</span></button>
+      <button id="sample-json" class="source" type="button" disabled><strong>Sample NDJSON</strong><span>1,000,000 orders, nested</span></button>
+    </div>
+    <input id="file" type="file" multiple hidden>
+    <p id="load-status" class="muted small" role="status"></p>
+    <ul id="files" class="files"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="command-h">
+    <h2 id="command-h">Command</h2>
+    <div class="command">
+      <span class="prompt" aria-hidden="true">$ scanio</span>
+      <textarea id="command" rows="2" spellcheck="false" autocapitalize="off" autocomplete="off" aria-labelledby="command-h" placeholder="stats your.csv"></textarea>
+    </div>
+    <div class="row">
+      <div id="examples" class="chips"></div>
+      <div class="actions">
+        <button id="copy" type="button" class="ghost">Copy</button>
+        <button id="cancel" type="button" class="ghost" hidden>Cancel</button>
+        <button id="run" type="button" class="primary" disabled>Run <kbd>↵</kbd></button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="result-h">
+    <div class="row">
+      <h2 id="result-h">Result</h2>
+      <button id="download" type="button" class="ghost" hidden>Download</button>
+    </div>
+    <div id="stats" class="stats" role="status"><span class="muted">Load a file or a sample first.</span></div>
+    <p id="message" class="notice" hidden></p>
+    <div id="table-wrap" class="table-wrap" tabindex="0" hidden><table id="table"></table></div>
+    <pre id="text" class="text" tabindex="0" hidden></pre>
+    <p id="truncated" class="muted small" hidden></p>
+  </section>
+</main>
+
+<footer class="muted small">
+  <p>Times are for this page, which uses one processor core. The installed command uses all of them. It also comes as a library for Python, Node.js and C: <a href="https://github.com/melihbirim/libscanio#install">how to install</a>.</p>
+</footer>
+
+<div id="overlay" class="overlay" hidden>Drop to load</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

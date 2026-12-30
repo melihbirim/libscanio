@@ -78,6 +78,10 @@ impl SharedFile {
             let read = std::os::unix::fs::FileExt::read_at(&self.file, buf, pos);
             #[cfg(windows)]
             let read = std::os::windows::fs::FileExt::seek_read(&self.file, buf, pos);
+            // WebAssembly in a browser: one thread, so nothing else moves the position.
+            #[cfg(target_os = "wasi")]
+            let read = std::io::Seek::seek(&mut &self.file, std::io::SeekFrom::Start(pos))
+                .and_then(|_| std::io::Read::read(&mut &self.file, buf));
             match read {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
