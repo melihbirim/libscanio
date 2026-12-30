@@ -20,7 +20,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
-- [ ] The command line for people in a terminal, see below. It changes the output, so it cannot wait for 1.1.
+- [x] The command line for people in a terminal, see below.
 
 After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
 
@@ -38,14 +38,16 @@ Decided:
   - `scanio freq <file> <column>`: every value and how often it occurs, most frequent first.
   - `scanio top <file> <column>`: the 10 rows with the largest numbers.
 - `--where`, `--limit` and `--format` mean the same in every command.
+- In a terminal the output is a table with aligned columns that fits the screen, and only the first 20 rows unless `--limit` says otherwise, with a note on stderr that there are more. In a pipe or a file: CSV with every row.
 
-Proposed, not decided:
+Chosen while building it:
 
 - `-` as the file reads a pipe. JSON is recognised by a `{` or `[` at the start, and `--from csv` or `--from ndjson` overrules that. A pipe is read on one thread, so it is slower than a file.
-- In a terminal the rows are a table with aligned columns, and only the first 20 unless `--limit` says otherwise, with a note that there are more. In a pipe or a file: CSV with every row.
+- Rows of a pipe are shown as they arrive, so `tail -f app.log | scanio -` works.
 - A file with the name of a command is read with `./stats`.
-
-Work this takes: `stats` is only in the Python package today, with one pass per column, and has to move to the core. `freq` and `top` use what the core has. Reading a pipe is new: the column names and the rows are read by opening the file twice.
+- `stats` looks at every value, not at a sample. JSON columns that the first record lacks are found in the first 1 MB. In a terminal `stats` still shows every column of the file, and `freq` the first 20 values.
+- `top` has the column it sorts by first in a terminal, where not every column may fit.
+- One more dependency, `terminal_size`, only in the command: the width of the screen.
 
 Not planned: joins, splitting files, a query language.
 
@@ -65,7 +67,7 @@ Correctness first, then speed.
 - Full replacement in this repository. Zig is deleted once Rust matches it.
 - `include/libscanio.h` and the CPython C files stay. Only the library behind them changes.
 - The Node.js addon uses `napi-rs`.
-- Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon.
+- Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon, `terminal_size` in the command.
 - `unsafe` only at the C boundary.
 - `scan`, `scan_array` and `aggregate` do not notice a mistake such as `{"a":1,"c" 3}` in a JSON record behind the last column they need, unless the record does not end. A filtered `count`, `group_by`, `topk` and validation do. Kept: checking it everywhere doubles the time of `aggregate` and `scan_array` on NDJSON (1M rows, 4 cores: 0.2 s to 0.4 s).
 - JSON values without quotes are kept as text and not checked: `oops`, `01`, `1 2`, a missing value and a comma before `}` are accepted everywhere. Kept for 1.0, like the point above.

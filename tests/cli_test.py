@@ -1,0 +1,316 @@
+"""The `scanio` command against an independent implementation in Python.
+
+    cargo build --release && python3 tests/cli_test.py [seed]
+
+Every query runs on a file and through a pipe, and must print the same.
+"""
+import csv, datetime, io, json, os, random, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCANIO = os.environ.get("SCANIO", str(ROOT / "target/release" / ("scanio.exe" if os.name == "nt" else "scanio")))
+checks = failures = 0
+
+
+def check(name, got, want):
+    global checks, failures
+    checks += 1
+    if got != want:
+        failures += 1
+        if failures < 20:
+            print(f"FAIL {name}\n  got  {got!r:.600}\n  want {want!r:.600}")
+
+
+def run(*args, stdin=None):
+    p = subprocess.run([SCANIO, *map(str, args)], input=stdin, capture_output=True, stdin=subprocess.DEVNULL if stdin is None else None)
+    return p.returncode, p.stdout.decode(), p.stderr.decode()
+
+
+def to_csv(rows):
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(rows)
+    return out.getvalue()
+
+
+def parse(text):
+    """Rows of CSV. The field of a row with one empty field is not lost."""
+    return [row or [""] for row in csv.reader(io.StringIO(text))]
+
+
+# ── an independent model ─────────────────────────────────────────────
+
+def number(text):
+    if not text or text.strip() != text or text.lower().lstrip("+-")[:1] in ("i", "n", ""):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def is_datetime(text):
+    try:
+        datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S" if " " in text else "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def shortest(v):
+    text = repr(float(v))
+    return text[:-2] if text.endswith(".0") else text
+
+
+def model_stats(names, rows):
+    result = [["column", "type", "count", "empty", "min", "max", "avg"]]
+    for i, name in enumerate(names):
+        values = [r[i] for r in rows if r[i] != ""]
+        numbers = [number(v) for v in values]
+        low = high = avg = ""
+        if not values:
+            kind = "empty"
+        elif None not in numbers:
+            kind = "integer" if all(v.lstrip("+-").isdigit() for v in values) else "float"
+            exact = int if kind == "integer" else float
+            low, high = min(values, key=exact), max(values, key=exact)
+            total = 0.0
+            for n in numbers:
+                total += n
+            avg = shortest(total / len(numbers))
+        elif all(v.lower() in ("true", "false") for v in values):
+            kind = "boolean"
+        elif all(map(is_datetime, values)):
+            kind, low, high = "datetime", min(values), max(values)
+        else:
+            kind = "string"
+        result.append([name, kind, str(len(values)), str(len(rows) - len(values)), low, high, avg])
+    return result
+
+
+def model_freq(name, values):
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    return [[name, "count"]] + [[v, str(n)] for v, n in sorted(counts.items(), key=lambda e: -e[1])]
+
+
+# ── random tables ────────────────────────────────────────────────────
+
+def random_table(r):
+    columns = {
+        "id": lambda i: str(9007199254740992 + r.randrange(50)),
+        "level": lambda i: r.choice(["error", "info", "warn", ""]),
+        "ms": lambda i: r.choice([str(r.randrange(1000)), f"{r.uniform(-50, 50):.3f}"]),
+        "when": lambda i: f"2024-0{r.randint(1, 9)}-1{r.randrange(10)} 10:00:00",
+        "ok": lambda i: r.choice(["true", "false"]),
+        "text": lambda i: r.choice(['a, "b"', "é ü", "x" * 60, "", "7"]),
+        "mostly": lambda i: "text" if i == 700 else str(i % 50),
+        "nothing": lambda i: "",
+    }
+    names = r.sample(sorted(columns), r.randint(1, len(columns)))
+    n = r.choice([0, 1, 5, 30, 1000, 20_000])
+    return names, [[columns[c](i) for c in names] for i in range(n)]
+
+
+def as_json(r, names, rows, array):
+    lines = []
+    for i, row in enumerate(rows):
+        # A key may be missing in any record but the first.
+        record = {c: v for c, v in zip(names, row) if i == 0 or v != "" or r.random() < 0.5}
+        lines.append(json.dumps(record))
+    return "[" + ",\n".join(lines) + "]" if array else "".join(line + "\n" for line in lines)
+
+
+def random_checks(directory, seed, seconds):
+    r = random.Random(seed)
+    end = time.time() + seconds
+    files = 0
+    while time.time() < end:
+        files += 1
+        names, rows = random_table(r)
+        kind = r.choice(["csv", "ndjson", "json"]) if rows else "csv"
+        text = to_csv([names] + rows) if kind == "csv" else as_json(r, names, rows, kind == "json")
+        path = directory / f"t.{kind}"
+        path.write_bytes(text.encode())
+        unnamed = directory / "t.log"
+        unnamed.write_bytes(text.encode())
+        column = r.choice(names)
+        at = names.index(column)
+        where, keep = [], rows
+        if r.random() < 0.5 and rows:
+            value = r.choice(rows)[at]
+            if value.strip() and "," not in value:
+                wanted = number(value)
+                same = lambda v: v == value if wanted is None or number(v) is None else number(v) == wanted
+                negate = r.random() < 0.5
+                where = ["--where", f"{column} = {value}"] + ["--not"] * negate
+                keep = [row for row in rows if same(row[at]) != negate]
+        if len(names) == 1 and kind == "csv" and any(row == [""] for row in rows):
+            continue  # Python's csv writes "" for these, which reads back as an empty field
+        limit = r.choice([None, 0, 1, 7])
+        cut = ["--limit", limit] * (limit is not None)
+        queries = [
+            ([], cut, [names] + keep[:limit]),
+            ([], ["--count"], [[str(len(keep))]]),
+            (["stats"], [], model_stats(names, keep)),
+            (["freq"], cut, model_freq(column, [row[at] for row in keep])[: None if limit is None else limit + 1]),
+        ]
+        best = [row for row in keep if number(row[at]) is not None]
+        k = 10 if limit is None else limit
+        keys = sorted((number(row[at]) for row in best), reverse=True)[:k]
+        for command, options, want in queries + [(["top"], cut, keys)]:
+            extra = [column] if command in (["freq"], ["top"]) else []
+            tail = [*extra, *where, *options]
+            outputs = {
+                "file": run(*command, path, *tail),
+                "pipe": run(*command, "-", *tail, stdin=text.encode()),
+                "--from": run(*command, unnamed, *tail, "--from", "csv" if kind == "csv" else "ndjson"),
+            }
+            for source, (code, out, err) in outputs.items():
+                name = f"{seed} {kind} {len(rows)} rows, {source}: {command} {tail}"
+                check(name + " code", (code, err), (0, ""))
+                got = parse(out)
+                if command == ["top"]:
+                    check(name + " header", got[0], names)
+                    got = got[1:]
+                    check(name + " rows exist", all(row in best for row in got), True)
+                    got = [number(row[at]) for row in got]
+                check(name, got, want)
+            check(f"{seed} {command} {tail} the same everywhere", len({o[1] for o in outputs.values()}), 1)
+    return files
+
+
+# ── fixed cases ──────────────────────────────────────────────────────
+
+LOG = ('{"t":"10:01","level":"error","user":{"id":7}}\n{"t":"10:02","level":"info"}\n'
+       '{"t":"10:03","level":"error","ms":120}\n{"t":"10:04","level":"warn","ms":007}\n')
+
+
+def fixed_checks(d):
+    log = d / "log.ndjson"
+    log.write_text(LOG)
+    check("header", run(log, "--columns", "t,user.id"), (0, "t,user.id\n10:01,7\n10:02,\n10:03,\n10:04,\n", ""))
+    check("no header", run(log, "--columns", "t", "--limit", 1, "--no-header"), (0, "10:01\n", ""))
+    check("late column", run("top", log, "ms", "--limit", 1), (0, "t,level,user.id,ms\n10:03,error,,120\n", ""))
+    check("late column in stats", run("stats", log)[1].splitlines()[-1], "ms,integer,2,2,007,120,63.5")
+    check("stats as JSON", json.loads(run("stats", log, "--format", "ndjson")[1].splitlines()[-1]),
+          {"column": "ms", "type": "integer", "count": 2, "empty": 2, "min": "007", "max": 120, "avg": 63.5})
+    check("freq as JSON", run("freq", log, "level", "--format", "ndjson", "--limit", 1)[1], '{"level":"error","count":2}\n')
+    check("group", run(log, "--group-by", "level", "--agg", "ms", "--no-header")[1].splitlines()[0], "error,1,120,120,120,120")
+    check("unknown column", run("freq", log, "nope")[0], 2)
+    check("unknown column in a pipe", run("freq", "-", "nope", stdin=LOG.encode())[0], 2)
+    check("unknown CSV column", run("top", "-", "nope", stdin=b"a\n1\n"), (2, "", "scanio: unknown column: nope\n"))
+    check("not in the rows read", run(log, "--columns", "t,ms", "--limit", 1), (0, "t,ms\n10:01,\n", "scanio: no column 'ms' in the rows read\n"))
+    check("empty pipe", run("-", stdin=b"")[::2], (1, "scanio: cannot open -: EmptyFile\n"))
+    check("empty array", run("-", stdin=b"[]"), (0, "\n", ""))
+    check("empty array in stats", run("stats", "-", stdin=b"[]"), (0, "column,type,count,empty,min,max,avg\n", ""))
+    check("cut-off array in a pipe", run("-", "--count", stdin=b'[{"a":1},')[0], 1)
+    check("byte order mark", run("-", stdin=b"\xef\xbb\xbfa,b\n1,2\n")[1], "a,b\n1,2\n")
+    check("white space before JSON", run("-", stdin=b" \n" * 300 + b'{"a":1}')[1], "a\n1\n")
+    check("CSV that looks like JSON", run("-", "--from", "csv", stdin=b"[a],b\n1,2\n")[1], "[a],b\n1,2\n")
+    (d / "stats").write_text("a\n1\n")
+    check("a file called stats", run(d / "stats")[1], "a\n1\n")
+
+    schema = d / "schema.json"
+    schema.write_text('{"a": {"type": "integer"}}')
+    data = b"a,b\n1,x\ny,z\n"
+    check("report of a pipe", (lambda o: (o[0], json.loads(o[1])["rows_invalid"]))(run("-", "--validate", schema, stdin=data)), (1, 1))
+    check("valid rows", run("-", "--validate", schema, "--valid", stdin=data)[1], "a,b\n1,x\n")
+    check("invalid rows", run("-", "--validate", schema, "--invalid", "--no-header", stdin=data)[1], "y,z\n")
+    named = d / "named.log"
+    named.write_text('{"a":1}\n{"a":"x"}\n' * 100_000)
+    out = run(named, "--from", "ndjson", "--validate", schema)
+    check("--from with --validate", json.loads(out[1])["rows_invalid"], 100_000)
+
+    rows = d / "rows.csv"
+    rows.write_text("n,text\n" + "".join(f"{i},value {i}\n" for i in range(50)))
+    code, out, err = run(rows, "--format", "table")
+    check("table", (code, out.splitlines()[:3], len(out.splitlines())), (0, [" n  text", "--  --------", " 0  value 0"], 22))
+    check("table note", err, "scanio: only the first 20 rows. For everything: --format csv\n")
+    check("table with a limit", len(run(rows, "--format", "table", "--limit", 30)[1].splitlines()), 32)
+    check("table that fits", run(rows, "--format", "table", "--where", "n < 20")[2], "")
+
+
+def live_check():
+    """A row is shown when it arrives, not when the pipe ends."""
+    for first, second, want in [
+        ("a,b\n1,2\n", "3,4\n", ["a,b", "1,2", "3,4"]),
+        ('{"a":1}\n', '{"a":2}\n', ["a", "1", "2"]),
+        ('[{"a":1}', ',{"a":2}]', ["a", "1", "2"]),
+    ]:
+        p = subprocess.Popen([SCANIO, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        killer = threading.Timer(20, p.kill)
+        killer.start()
+        p.stdin.write(first)
+        p.stdin.flush()
+        got = [p.stdout.readline().strip() for _ in range(2)]
+        p.stdin.write(second)
+        p.stdin.close()
+        got.append(p.stdout.readline().strip())
+        killer.cancel()
+        check(f"live {first!r}", (got, p.wait()), (want, 0))
+
+
+def terminal_check(d):
+    if os.name == "nt":
+        return
+    import fcntl, pty, struct, termios
+    path = d / "wide.csv"
+    path.write_text(",".join(f"column{i}" for i in range(30)) + "\n" + (",".join("1" * 30) + "\n") * 40)
+    for args, columns, lines, last in [
+        ([path], 60, 23, "scanio: only the first 20 rows, 24 more columns do not fit. For everything: --format csv"),
+        ([path, "--format", "csv"], 60, None, None),
+        (["stats", path], 80, 32, None),
+    ]:
+        main, side = pty.openpty()
+        fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+        p = subprocess.Popen([SCANIO, *map(str, args)], stdout=side, stderr=side, stdin=subprocess.DEVNULL)
+        os.close(side)
+        out = b""
+        try:
+            while chunk := os.read(main, 65536):
+                out += chunk
+        except OSError:
+            pass
+        os.close(main)
+        p.wait()
+        shown = out.decode().replace("\r\n", "\n").splitlines()
+        if lines:
+            table = shown[:-1] if last else shown
+            check(f"terminal {args} width", max(map(len, table)) <= columns, True)
+            check(f"terminal {args}", (len(shown), last or shown[-1]), (lines, shown[-1]))
+        else:
+            check(f"terminal {args}", len(shown), 41)
+    # Rows of a pipe are in the terminal before the pipe ends, and end after 20.
+    main, side = pty.openpty()
+    p = subprocess.Popen([SCANIO, "-"], stdin=subprocess.PIPE, stdout=side, stderr=side)
+    os.close(side)
+    killer = threading.Timer(20, p.kill)
+    killer.start()
+    p.stdin.write(b"name,n\nabc,1\n")
+    p.stdin.flush()
+    out = b""
+    while out.count(b"\n") < 3:
+        out += os.read(main, 65536)
+    check("live table", out.decode().replace("\r", ""), "name  n\n----  -\nabc   1\n")
+    p.stdin.write(b"abc,2\n" * 30)
+    p.stdin.flush()  # but not closed
+    check("a live table ends", p.wait(), 0)
+    killer.cancel()
+    check("live table rows", os.read(main, 65536).decode().count("abc"), 19)
+    os.close(main)
+    p = subprocess.Popen(f"'{SCANIO}' '{path}' --format csv | head -1; echo ${{PIPESTATUS[0]}}", shell=True, executable="/bin/bash",
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    check("head", p.communicate()[0].splitlines()[1], "0")
+
+
+if __name__ == "__main__":
+    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 15
+    with tempfile.TemporaryDirectory() as directory:
+        fixed_checks(Path(directory))
+        live_check()
+        terminal_check(Path(directory))
+        files = random_checks(Path(directory), seed, seconds)
+    print(f"{checks - failures}/{checks} checks of the command passed, {files} random files")
+    sys.exit(failures > 0)

@@ -28,7 +28,10 @@ inference (same as raw CSV); parse numerically after reading.
 ## CLI
 
 ```
-scanio <file> [options]
+scanio <file> [options]                rows
+scanio stats <file> [options]          type, empty values, min, max, avg per column
+scanio freq <file> <column> [options]  how often each value occurs
+scanio top <file> <column> [options]   the 10 rows with the largest numbers
 
   --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
                        OP is one of = != > >= < <=
@@ -36,15 +39,19 @@ scanio <file> [options]
   --limit <n>         stop after n matching rows
   --count              print just the number of matching rows
   --not                invert --where: emit the rows it REJECTS
-  --format <fmt>       csv (default) or ndjson
+  --format <fmt>       csv (default), ndjson, or table (default in a terminal)
+  --no-header          no line with the column names before CSV rows
+  --from <fmt>         read the file as csv or ndjson, whatever its name is
 ```
 
 Format (CSV / NDJSON / JSON array) is inferred from the file extension.
+`-` as the file reads a pipe; it is JSON if it starts with `{` or `[`.
 Output streams as it's found — memory stays flat regardless of match count.
 
 ```bash
 scanio orders.csv --where "amount > 1000 AND status = paid" --columns id,amount
 scanio events.ndjson --count --where "level = error"
+scanio stats events.ndjson                       # start here with an unknown file
 ```
 
 Import validation (schema keyed by column name, `type` one of
