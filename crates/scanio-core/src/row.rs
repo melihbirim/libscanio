@@ -45,6 +45,12 @@ impl<'a> Row<'a> {
         (self.line, self.alt, self.spans)
     }
 
+    /// Only the first `n` fields.
+    #[inline]
+    pub(crate) fn head(&self, n: usize) -> Row<'a> {
+        Row { spans: &self.spans[..n.min(self.spans.len())], ..*self }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.spans.len()

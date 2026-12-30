@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
+use crate::json::JsonHeader;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
 use crate::reader::DEFAULT_CHUNK_SIZE;
@@ -267,10 +268,10 @@ impl Query {
     #[inline]
     pub fn row(&self) -> Row<'_> {
         let row = self.source.row();
-        let (line, alt, spans) = row.parts();
+        let (line, alt, _) = row.parts();
         match (&self.columns, self.first) {
             (Some(_), _) => Row::new(line, alt, &self.projected),
-            (None, Some(first)) => Row::new(line, alt, &spans[..first.min(spans.len())]),
+            (None, Some(first)) => row.head(first),
             (None, None) => row,
         }
     }
@@ -280,6 +281,13 @@ impl Query {
     #[inline]
     pub(crate) fn field(&self, column: usize) -> Option<&[u8]> {
         if self.columns.is_some() { self.row().get(column) } else { self.source.row().get(column) }
+    }
+
+    pub(crate) fn into_json_header(self) -> Option<JsonHeader> {
+        match self.source {
+            Source::Csv(_) => None,
+            Source::Ndjson(s) => Some(s.into_header()),
+        }
     }
 
     /// The columns that the first JSON record does not have.
@@ -339,7 +347,7 @@ impl QueryOptions {
         }
     }
 
-    pub(crate) fn ndjson(&self) -> NdjsonOptions {
+    fn ndjson(&self) -> NdjsonOptions {
         NdjsonOptions {
             limits: self.limits,
             chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),

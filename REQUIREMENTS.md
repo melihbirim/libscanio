@@ -12,7 +12,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Nested JSON: objects are columns such as `user.id`, lists are JSON text. A column that is named in a query works even if the first record does not have it.
 - [ ] NDJSON in `bench/compare.py`, against the same engines.
 - [x] Blank and broken NDJSON lines mean the same everywhere.
-- [ ] Every core for `topk`, for `scan_array` with chosen columns, and for the JSON queries that use one thread. `group_by` splits only the columns it needs.
+- [x] Every core for `topk`, `aggregate`, `group_by` and `scan_array` in every format, with the results of one thread to the last bit. `scan` and `order_by` stay on one thread.
 - [ ] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
@@ -51,6 +51,7 @@ Correctness first, then speed.
 - When a JSON record has the same key twice, `scan_array` and a filtered `count` see both values, as `scan` does.
 - In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
+- A JSON array that is cut off in the middle of a record is an error everywhere, and text after its closing `]` is ignored everywhere. Zig did so only in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
 - A JSON column that the first record lacks can be named in a query. It is an `UnknownColumn` error at the end of the scan if no record has it. Zig knew only the columns of the first record.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.

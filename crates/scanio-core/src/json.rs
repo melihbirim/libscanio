@@ -164,19 +164,13 @@ pub(crate) struct JsonFields {
 }
 
 impl JsonFields {
-    /// Whether every extra column was in at least one of the records read.
+    /// Whether each extra column was in at least one of the records read.
+    pub(crate) fn seen(&self) -> &[bool] {
+        &self.seen
+    }
+
     pub(crate) fn seen_all(&self, header: &JsonHeader) -> bool {
-        (0..header.extra().len()).all(|i| self.seen.get(i) == Some(&true))
-    }
-
-    /// Takes over what a worker has seen.
-    pub(crate) fn merge_seen(&mut self, seen: &[bool]) {
-        self.seen.resize(seen.len().max(self.seen.len()), false);
-        self.seen.iter_mut().zip(seen).for_each(|(a, b)| *a |= b);
-    }
-
-    pub(crate) fn into_seen(self) -> Vec<bool> {
-        self.seen
+        self.seen.len() == header.extra().len() && self.seen.iter().all(|&s| s)
     }
 
     pub(crate) fn row<'a>(&'a self, line: &'a [u8]) -> Row<'a> {

@@ -184,8 +184,9 @@ pub fn aggregate_json(path: Unknown, column: Unknown, condition: Unknown) -> Res
         let column = names.resolve(column.as_bytes())?;
         let predicates = predicates(&mut names, condition.as_deref())?;
         let stop_after_column = last_column(&predicates, [column]);
-        let mut q = open(&path, QueryOptions { predicates, stop_after_column, extra_columns: names.extra(), ..Default::default() })?;
-        let a = core::aggregate(&mut q, column).map_err(named(&names.extra()))?;
+        let options = QueryOptions { predicates, stop_after_column, extra_columns: names.extra(), ..Default::default() };
+        let a = parallel::aggregate(path_from_bytes(path.as_bytes())?, &options, column, 0)
+            .map_err(named(&options.extra_columns))?;
         let mut out = vec![b'{'];
         write_aggregate(&mut out, &a);
         out.extend(format!(",\"has_values\":{}}}", a.count > 0).bytes());
@@ -248,12 +249,12 @@ pub fn scan_array_json(path: Unknown, condition: Unknown, columns: Unknown, limi
     json(run())
 }
 
-/// Opens an unprojected query and finds `column` in it.
-fn open_sorted(path: &str, column: &str, condition: Option<&str>) -> core::Result<(Query, usize)> {
+/// The options for an unprojected query, and the number of `column` in it.
+fn sorted_options(path: &str, column: &str, condition: Option<&str>) -> core::Result<(QueryOptions, usize)> {
     let mut names = column_names(path)?;
     let column = names.resolve(column.as_bytes())?;
     let predicates = predicates(&mut names, condition)?;
-    Ok((open(path, QueryOptions { predicates, extra_columns: names.extra(), ..Default::default() })?, column))
+    Ok((QueryOptions { predicates, extra_columns: names.extra(), ..Default::default() }, column))
 }
 
 #[napi(catch_unwind)]
@@ -263,8 +264,10 @@ pub fn topk_json(path: Unknown, column: Unknown, k: Unknown, condition: Unknown,
     let k = usize::try_from(int(k, 10)?).map_err(|_| fail("topkJson(path, column, k): k must not be negative"))?;
     let (condition, descending) = (optional_text(condition)?, flag(descending, true)?);
     let run = || {
-        let (mut q, column) = open_sorted(&path, &column, condition.as_deref())?;
-        let top = core::top_k(&mut q, column, k, descending).map_err(|e| named(q.extra_columns())(e))?;
+        let (options, column) = sorted_options(&path, &column, condition.as_deref())?;
+        let top = parallel::top_k(path_from_bytes(path.as_bytes())?, &options, column, k, descending, 0)
+            .map_err(named(&options.extra_columns))?;
+        let q = open(&path, options)?;
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");
@@ -288,7 +291,8 @@ pub fn order_by_json(path: Unknown, column: Unknown, condition: Unknown, descend
     let column = text(column, "orderByJson(path, column): column required")?;
     let (condition, descending) = (optional_text(condition)?, flag(descending, false)?);
     let run = || {
-        let (mut q, column) = open_sorted(&path, &column, condition.as_deref())?;
+        let (options, column) = sorted_options(&path, &column, condition.as_deref())?;
+        let mut q = open(&path, options)?;
         let rows = core::order_by(&mut q, column, descending).map_err(|e| named(q.extra_columns())(e))?;
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
