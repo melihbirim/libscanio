@@ -34,6 +34,7 @@ cargo test                       # unit tests
 python3 examples/smoke_test.py   # C ABI through ctypes
 python3 tests/differential_test.py
 python3 tests/nested_json_test.py
+python3 tests/cli_test.py        # the command, against a model in Python
 (cd python && python3 setup.py build_ext --inplace) && python3 python/tests/test_scan.py
 (cd node && npm run build && npm test)
 ```

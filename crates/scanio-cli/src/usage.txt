@@ -1,13 +1,24 @@
-usage: scanio <file> [options]
+usage: scanio <file> [options]                rows
+       scanio stats <file> [options]          type, empty values, min, max and
+                                              average of every column
+       scanio freq <file> <column> [options]  how often each value occurs
+       scanio top <file> <column> [options]   the 10 rows with the largest numbers
+
+  <file> is CSV, NDJSON or a JSON array, by its extension. - reads a pipe, which
+  is JSON if it starts with { or [. A file with the name of a command is ./stats
 
   --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
                       OP is one of = != > >= < <=
                       write values without quotes; there is no OR
+  --not               invert --where: the rows it REJECTS
   --columns <a,b,c>   only these columns, in this order
-  --limit <n>         stop after n matching rows
+  --limit <n>         stop after n rows
   --count             print just the number of matching rows
-  --not               invert --where: emit the rows it REJECTS
-  --format <fmt>      csv (default) or ndjson
+  --from <fmt>        read the file as csv or ndjson, whatever its name is
+  --format <fmt>      write csv, ndjson or table. By default a table in a
+                      terminal, with 20 rows unless --limit says otherwise,
+                      and else csv with every row
+  --no-header         no line with the column names
   --group-by <col>    group by this column (requires --agg)
   --agg <col>         aggregate this column: count/sum/min/max/avg per group
   --help
@@ -28,6 +39,5 @@ whenever they ran, so a pipeline under `set -e` is not aborted by
 the very rejects it asked to see. --validate does not combine with
 --where/--columns/--limit/--count.
 
-Reads CSV, NDJSON and JSON arrays; the format is inferred from the
-file extension. Output streams as it is found, so memory stays flat
-regardless of how much matches.
+Output streams as it is found, so memory stays flat regardless of how much
+matches. `freq` and --group-by keep every different value in memory.

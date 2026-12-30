@@ -62,6 +62,9 @@ jobs:
       - name: Nested JSON test
         run: python tests/nested_json_test.py
 
+      - name: Command line test
+        run: python tests/cli_test.py
+
       - name: Batch API benchmark smoke (gate on correctness)
         run: |
           python bench/batches.py --rows 2000 --reps 1 --json batch-results.json

@@ -95,7 +95,16 @@ scanio sample.csv --where "cab_type = yellow" --columns trip_id,cab_type
 scanio sample.csv --where "revenue > 1000 AND cab_type = yellow" --count
 scanio events.ndjson --where "status IN (open, pending)" --format ndjson
 scanio sample.csv --group-by cab_type --agg total_amount
+
+scanio stats app.ndjson                              # type, empty values, min, max, avg per column
+scanio freq app.ndjson level                         # how often each value occurs
+scanio top app.ndjson ms --where "level = error"     # the 10 rows with the largest ms
+tail -f app.ndjson | scanio - --where "level = error" --columns time,msg
 ```
+
+In a terminal the output is a table with the first 20 rows; `--limit` shows more.
+In a pipe or a file it is CSV with every row, after a line with the column names
+that `--no-header` leaves out.
 
 Not a general query language: one file, flags, no joins, no multi-column
 GROUP BY, no SQL. `--group-by`/`--agg` cover the single-column case; for
@@ -242,6 +251,7 @@ python3 tests/c_abi_test.py                          # the C library, loaded fro
 python3 python/tests/test_scan.py
 (cd node && npm run build && npm test)               # Node addon
 python3 tests/differential_test.py                   # every client, same queries, cross-checked
+python3 tests/cli_test.py                            # the command, against a model in Python
 ```
 
 ## Non-goals
