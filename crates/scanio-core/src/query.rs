@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::limits::InputLimits;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
@@ -129,6 +129,11 @@ pub struct QueryOptions {
     pub delimiter: Option<u8>,
     pub chunk_size: Option<usize>,
     pub stop_after_column: Option<usize>,
+    /// Names of columns that the first JSON record does not have, from
+    /// [`crate::ColumnNames`]. They come after the known columns, and are only
+    /// part of the rows if `columns` asks for them. If no record has one of them,
+    /// reading ends with an `UnknownColumn` error.
+    pub extra_columns: Vec<Vec<u8>>,
 }
 
 enum Source {
@@ -162,12 +167,15 @@ pub struct Query {
     limit: usize,
     returned: usize,
     projected: Vec<Span>,
+    /// How many columns the first record has, if there are extra ones.
+    first: Option<usize>,
 }
 
 impl Query {
     pub fn open(path: impl AsRef<Path>, options: QueryOptions) -> Result<Query> {
         let path = path.as_ref();
         let source = match options.format.unwrap_or_else(|| Format::of(path)) {
+            Format::Csv if !options.extra_columns.is_empty() => return Err(Error::UnknownColumn),
             Format::Csv => Source::Csv(Box::new(Scanner::open(path, options.csv())?)),
             Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::open(path, options.ndjson())?)),
         };
@@ -176,6 +184,7 @@ impl Query {
 
     pub fn from_bytes(bytes: impl Into<Vec<u8>>, format: Format, options: QueryOptions) -> Result<Query> {
         let source = match format {
+            Format::Csv if !options.extra_columns.is_empty() => return Err(Error::UnknownColumn),
             Format::Csv => Source::Csv(Box::new(Scanner::from_bytes(bytes, options.csv())?)),
             Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::from_bytes(bytes, options.ndjson())?)),
         };
@@ -183,7 +192,13 @@ impl Query {
     }
 
     fn new(source: Source, options: QueryOptions) -> Query {
+        let extra = options.extra_columns.len();
+        let columns = match &source {
+            Source::Csv(s) => s.header().len(),
+            Source::Ndjson(s) => s.header().len(),
+        };
         Query {
+            first: (extra > 0).then(|| columns - extra),
             source,
             columns: options.columns,
             predicates: options.predicates,
@@ -252,11 +267,33 @@ impl Query {
     #[inline]
     pub fn row(&self) -> Row<'_> {
         let row = self.source.row();
-        if self.columns.is_none() {
-            return row;
+        let (line, alt, spans) = row.parts();
+        match (&self.columns, self.first) {
+            (Some(_), _) => Row::new(line, alt, &self.projected),
+            (None, Some(first)) => Row::new(line, alt, &spans[..first.min(spans.len())]),
+            (None, None) => row,
         }
-        let (line, alt, _) = row.parts();
-        Row::new(line, alt, &self.projected)
+    }
+
+    /// A field of the current row by its number in [`Query::row`], or without a
+    /// projection also one of the extra columns.
+    #[inline]
+    pub(crate) fn field(&self, column: usize) -> Option<&[u8]> {
+        if self.columns.is_some() { self.row().get(column) } else { self.source.row().get(column) }
+    }
+
+    /// The columns that the first JSON record does not have.
+    pub fn extra_columns(&self) -> &[Vec<u8>] {
+        self.first.map_or(&[], |first| &self.header()[first..])
+    }
+
+    /// The names of the fields of [`Query::row`].
+    pub fn names(&self) -> Vec<&[u8]> {
+        let header = self.header();
+        match &self.columns {
+            Some(columns) => columns.iter().map(|&c| header.get(c).map_or(&[][..], Vec::as_slice)).collect(),
+            None => header[..self.first.unwrap_or(header.len())].iter().map(Vec::as_slice).collect(),
+        }
     }
 
     /// Whether the current record is all ASCII, which makes every field valid
@@ -289,20 +326,25 @@ impl Query {
 }
 
 impl QueryOptions {
+    pub(crate) fn delimiter(&self) -> u8 {
+        self.delimiter.unwrap_or(b',')
+    }
+
     fn csv(&self) -> ScannerOptions {
         ScannerOptions {
             limits: self.limits,
-            delimiter: self.delimiter.unwrap_or(b','),
+            delimiter: self.delimiter(),
             chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
             stop_after_column: self.stop_after_column,
         }
     }
 
-    fn ndjson(&self) -> NdjsonOptions {
+    pub(crate) fn ndjson(&self) -> NdjsonOptions {
         NdjsonOptions {
             limits: self.limits,
             chunk_size: self.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
             stop_after_column: self.stop_after_column,
+            extra_columns: self.extra_columns.clone(),
         }
     }
 }

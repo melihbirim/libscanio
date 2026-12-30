@@ -5,7 +5,7 @@
 mod common;
 
 use common::TempFile;
-use scanio_core::{parallel, Op, Predicate};
+use scanio_core::{parallel, Op, Predicate, QueryOptions};
 
 #[test]
 fn large_files_start_threads_and_small_ones_do_not() {
@@ -13,8 +13,8 @@ fn large_files_start_threads_and_small_ones_do_not() {
     let started = |file: &TempFile| {
         let before = parallel::threads_started();
         parallel::count_rows(file, 4).unwrap();
-        parallel::count_rows_where(file, b',', &predicates, false, 4).unwrap();
-        parallel::group_by(file, b',', 0, 0, 4).unwrap();
+        parallel::count_rows_where(file, &QueryOptions { predicates: predicates.to_vec(), ..Default::default() }, 4).unwrap();
+        parallel::group_by(file, &QueryOptions::default(), 0, 0, 4).unwrap();
         parallel::threads_started() - before
     };
     assert_eq!(started(&TempFile::new(".csv", "a\n1\n2\n")), 0);

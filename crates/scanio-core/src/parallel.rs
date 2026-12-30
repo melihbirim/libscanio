@@ -18,12 +18,11 @@ use crate::csv::Fields;
 use crate::error::{Error, Result};
 use crate::json::JsonFields;
 use crate::limits::InputLimits;
-use crate::ndjson::{starts_an_array, NdjsonOptions, NdjsonScanner};
+use crate::ndjson::{starts_an_array, NdjsonScanner};
 use crate::number::parse_numeric;
 use crate::query::{matches, Format, Predicate, Query, QueryOptions};
 use crate::reader::{is_blank, without_cr, Blank, LineCount, ObjectScan};
 use crate::row::Row;
-use crate::scanner::{Scanner, ScannerOptions};
 
 const WORKER_CHUNK: usize = 1024 * 1024;
 const MIN_BYTES_PER_THREAD: u64 = 64 * 1024;
@@ -228,12 +227,9 @@ impl SharedFile {
         Ok(format == Format::Ndjson && starts_an_array(&self.head(256)?))
     }
 
-    /// Where the rows start: after the header line of a CSV file.
-    fn data_start(&self, format: Format) -> Result<u64> {
-        match format {
-            Format::Csv => self.after_next_newline(0),
-            Format::Ndjson => Ok(0),
-        }
+    /// Where the rows of a CSV file start: after the header line.
+    fn data_start(&self) -> Result<u64> {
+        self.after_next_newline(0)
     }
 }
 
@@ -301,72 +297,80 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
     }
 }
 
-/// How many rows match `predicates`.
-pub fn count_rows_where(
-    path: impl AsRef<Path>,
-    delimiter: u8,
-    predicates: &[Predicate],
-    negate: bool,
+/// Reads every record of a JSON file on several threads. Each has its own `T`,
+/// from `new`, and calls `each` for its rows. They are returned in file order.
+fn read_json<T: Send>(
+    file: &SharedFile,
+    path: &Path,
+    options: &QueryOptions,
     threads: usize,
-) -> Result<usize> {
+    new: impl Fn() -> T + Sync,
+    each: impl Fn(&mut T, Row<'_>) -> Result<()> + Sync,
+) -> Result<Vec<T>> {
+    let header = NdjsonScanner::open(path, options.ndjson())?.into_header();
+    let threads = thread_count(threads, file.size);
+    let is_array = file.is_json_array(Format::Ndjson)?;
+    let ranges = if is_array { file.split_objects(threads)? } else { file.split_lines(0, threads)? };
+    let parts = run(ranges, |range| {
+        let mut out = new();
+        let mut fields = JsonFields::default();
+        let mut read = |record: &[u8]| {
+            fields.read(record, &header, header.names.len())?;
+            each(&mut out, fields.row(record))
+        };
+        if is_array {
+            file.for_each_object(range, read)?;
+        } else {
+            file.for_each_line(range, |line| if is_blank(line) { Ok(()) } else { read(line) })?;
+        }
+        Ok((out, fields.into_seen()))
+    })?;
+    let mut total = JsonFields::default();
+    let mut outs = Vec::new();
+    for (out, seen) in all(parts)? {
+        total.merge_seen(&seen);
+        outs.push(out);
+    }
+    if total.seen_all(&header) { Ok(outs) } else { Err(Error::UnknownColumn) }
+}
+
+/// How many rows match the predicates. Of the options only `delimiter`,
+/// `predicates`, `negate` and `extra_columns` are used.
+pub fn count_rows_where(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> Result<usize> {
     let path = path.as_ref();
+    let QueryOptions { predicates, negate, .. } = options;
     if predicates.is_empty() {
-        return if negate { Ok(0) } else { count_rows(path, threads) };
+        return if *negate { Ok(0) } else { count_rows(path, threads) };
     }
     let file = SharedFile::open(path)?;
-    let accepts = |row: Row<'_>| matches(row, predicates, negate);
-
-    if file.is_json_array(Format::of(path))? {
-        let header = NdjsonScanner::open(path, NdjsonOptions::default())?.into_header();
-        let ranges = file.split_objects(thread_count(threads, file.size))?;
-        return sum(run(ranges, |range| {
-            let mut fields = JsonFields::default();
-            let mut n = 0;
-            file.for_each_object(range, |object| {
-                fields.read(object, &header, header.names.len())?;
-                n += accepts(fields.row(object)) as usize;
-                Ok(())
-            })?;
-            Ok(n)
-        })?);
+    let accepts = |row: Row<'_>| matches(row, predicates, *negate);
+    if Format::of(path) == Format::Ndjson {
+        let parts = read_json(&file, path, options, threads, || 0, |n, row| {
+            *n += accepts(row) as usize;
+            Ok(())
+        })?;
+        return Ok(parts.into_iter().sum());
+    }
+    if !options.extra_columns.is_empty() {
+        return Err(Error::UnknownColumn);
     }
 
-    let format = Format::of(path);
-    let start = file.data_start(format)?;
+    let start = file.data_start()?;
     if start >= file.size {
         return Ok(0);
     }
     let ranges = file.split_lines(start, thread_count(threads, file.size - start))?;
-    match format {
-        Format::Csv => {
-            let last_column = predicates.iter().map(Predicate::column).max();
-            sum(run(ranges, |range| {
-                let mut fields = Fields::default();
-                let mut n = 0;
-                file.for_each_line(range, |line| {
-                    fields.split(line, delimiter, &InputLimits::UNLIMITED, last_column)?;
-                    n += accepts(fields.row(line)) as usize;
-                    Ok(())
-                })?;
-                Ok(n)
-            })?)
-        }
-        Format::Ndjson => {
-            let header = NdjsonScanner::open(path, NdjsonOptions::default())?.into_header();
-            sum(run(ranges, |range| {
-                let mut fields = JsonFields::default();
-                let mut n = 0;
-                file.for_each_line(range, |line| {
-                    if !is_blank(line) {
-                        fields.read(line, &header, header.names.len())?;
-                        n += accepts(fields.row(line)) as usize;
-                    }
-                    Ok(())
-                })?;
-                Ok(n)
-            })?)
-        }
-    }
+    let last_column = predicates.iter().map(Predicate::column).max();
+    sum(run(ranges, |range| {
+        let mut fields = Fields::default();
+        let mut n = 0;
+        file.for_each_line(range, |line| {
+            fields.split(line, options.delimiter(), &InputLimits::UNLIMITED, last_column)?;
+            n += accepts(fields.row(line)) as usize;
+            Ok(())
+        })?;
+        Ok(n)
+    })?)
 }
 
 /// One column: the values back to back, and where each one ends. `offsets` has
@@ -424,101 +428,68 @@ impl Columns {
     }
 }
 
-/// Reads the matching rows of a file into columns.
-pub fn scan_columns(
-    path: impl AsRef<Path>,
-    delimiter: u8,
-    predicates: &[Predicate],
-    negate: bool,
-    threads: usize,
-) -> Result<Columns> {
+/// Reads the matching rows of a file into columns. Of the options only
+/// `delimiter`, `predicates`, `negate` and `extra_columns` are used.
+pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> Result<Columns> {
     let path = path.as_ref();
     let file = SharedFile::open(path)?;
-    if file.is_json_array(Format::of(path))? {
-        let options =
-            QueryOptions { predicates: predicates.to_vec(), negate, format: Some(Format::Ndjson), ..Default::default() };
-        let mut q = Query::open(path, options)?;
-        let mut columns = Columns::new(q.header().len());
-        while q.advance()? {
-            columns.push(q.row())?;
-        }
-        return Ok(columns);
+    let q = Query::open(path, QueryOptions { delimiter: options.delimiter, ..Default::default() })?;
+    let n_columns = q.header().len();
+    let push = |columns: &mut Columns, row: Row<'_>| {
+        if matches(row, &options.predicates, options.negate) { columns.push(row) } else { Ok(()) }
+    };
+    if Format::of(path) == Format::Ndjson {
+        return Columns::concat(read_json(&file, path, options, threads, || Columns::new(n_columns), push)?, n_columns);
+    }
+    if !options.extra_columns.is_empty() {
+        return Err(Error::UnknownColumn);
     }
 
-    let format = Format::of(path);
-    let start = file.data_start(format)?;
+    let start = file.data_start()?;
     if start >= file.size {
         return Ok(Columns::new(0));
     }
     let ranges = file.split_lines(start, thread_count(threads, file.size - start))?;
-    match format {
-        Format::Csv => {
-            let n_columns = Scanner::open(path, ScannerOptions { delimiter, ..Default::default() })?.header().len();
-            let parts = run(ranges, |range| {
-                let mut fields = Fields::default();
-                let mut columns = Columns::new(n_columns);
-                file.for_each_line(range, |line| {
-                    fields.split(line, delimiter, &InputLimits::UNLIMITED, None)?;
-                    let row = fields.row(line);
-                    if matches(row, predicates, negate) {
-                        columns.push(row)?;
-                    }
-                    Ok(())
-                })?;
-                Ok(columns)
-            })?;
-            Columns::concat(all(parts)?, n_columns)
-        }
-        Format::Ndjson => {
-            let header = NdjsonScanner::open(path, NdjsonOptions::default())?.into_header();
-            let n_columns = header.names.len();
-            let parts = run(ranges, |range| {
-                let mut fields = JsonFields::default();
-                let mut columns = Columns::new(n_columns);
-                file.for_each_line(range, |line| {
-                    if !is_blank(line) {
-                        fields.read(line, &header, n_columns)?;
-                        if matches(fields.row(line), predicates, negate) {
-                            columns.push(fields.row(line))?;
-                        }
-                    }
-                    Ok(())
-                })?;
-                Ok(columns)
-            })?;
-            Columns::concat(all(parts)?, n_columns)
-        }
-    }
+    let parts = run(ranges, |range| {
+        let mut fields = Fields::default();
+        let mut columns = Columns::new(n_columns);
+        file.for_each_line(range, |line| {
+            fields.split(line, options.delimiter(), &InputLimits::UNLIMITED, None)?;
+            push(&mut columns, fields.row(line))
+        })?;
+        Ok(columns)
+    })?;
+    Columns::concat(all(parts)?, n_columns)
 }
 
 /// The most one worker of [`group_by`] reads before the sums are made.
 const GROUP_BLOCK: u64 = 8 * 1024 * 1024;
 
-/// [`crate::group_by`] for a whole file. JSON is read by one thread.
+/// [`crate::group_by`] for a file. JSON and filters use one thread.
 ///
 /// Workers only split and parse. The sums are made in file order on one thread,
 /// so they are bit for bit the sums of a sequential scan. That happens after
 /// every block, so memory does not grow with the file, only with the groups.
 pub fn group_by(
     path: impl AsRef<Path>,
-    delimiter: u8,
+    options: &QueryOptions,
     group_column: usize,
     agg_column: usize,
     threads: usize,
 ) -> Result<Groups> {
     let path = path.as_ref();
-    if Format::of(path) == Format::Ndjson {
-        return crate::group_by(&mut Query::open(path, QueryOptions::default())?, group_column, agg_column);
+    if Format::of(path) == Format::Ndjson || !options.predicates.is_empty() || options.negate {
+        return crate::group_by(&mut Query::open(path, options.clone())?, group_column, agg_column);
     }
     let file = SharedFile::open(path)?;
-    let start = file.data_start(Format::Csv)?;
+    let start = file.data_start()?;
     if start >= file.size {
         return Ok(Groups::default());
     }
     let threads = thread_count(threads, file.size - start);
     // Smaller blocks for a small file, so that every thread has one.
     let block = GROUP_BLOCK.min((file.size - start).div_ceil(threads as u64));
-    group_blocks(&file, start, delimiter, group_column, agg_column, threads, block)
+    group_blocks(&file, start, options.delimiter(), group_column, agg_column, threads, block)
 }
 
 fn group_blocks(

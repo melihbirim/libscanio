@@ -61,6 +61,9 @@ struct Step {
 /// are columns.
 pub(crate) struct JsonHeader {
     pub(crate) names: Vec<Vec<u8>>,
+    /// How many of `names` come from the first record. The rest was asked for by
+    /// name and is searched for in every record.
+    pub(crate) first: usize,
     root: Node,
     steps: Vec<Step>,
     /// How many leading columns have keys that JSON writes without escapes.
@@ -72,12 +75,20 @@ impl JsonHeader {
         Self::parse(line).map_err(|_| Error::InvalidJson)
     }
 
+    pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
+        self.names.extend_from_slice(names);
+    }
+
+    fn extra(&self) -> &[Vec<u8>] {
+        &self.names[self.first..]
+    }
+
     fn parse(line: &[u8]) -> Result<JsonHeader> {
         let mut b = HeaderBuilder::default();
         let (root, _) = b.object(line, object_start(line)?, 1, &mut Vec::new())?;
         let escaped = |k: &Vec<u8>| memchr2(b'"', b'\\', k).is_some();
         let plain = b.steps.iter().position(|s| escaped(&s.key) || s.opens.iter().any(escaped));
-        Ok(JsonHeader { names: b.names, root, plain: plain.unwrap_or(b.steps.len()), steps: b.steps })
+        Ok(JsonHeader { first: b.names.len(), names: b.names, root, plain: plain.unwrap_or(b.steps.len()), steps: b.steps })
     }
 }
 
@@ -148,9 +159,26 @@ pub(crate) struct JsonFields {
     spans: Vec<Span>,
     /// Strings that had escapes.
     decoded: Vec<u8>,
+    /// Which of the columns that are not in the first record were in any record.
+    seen: Vec<bool>,
 }
 
 impl JsonFields {
+    /// Whether every extra column was in at least one of the records read.
+    pub(crate) fn seen_all(&self, header: &JsonHeader) -> bool {
+        (0..header.extra().len()).all(|i| self.seen.get(i) == Some(&true))
+    }
+
+    /// Takes over what a worker has seen.
+    pub(crate) fn merge_seen(&mut self, seen: &[bool]) {
+        self.seen.resize(seen.len().max(self.seen.len()), false);
+        self.seen.iter_mut().zip(seen).for_each(|(a, b)| *a |= b);
+    }
+
+    pub(crate) fn into_seen(self) -> Vec<bool> {
+        self.seen
+    }
+
     pub(crate) fn row<'a>(&'a self, line: &'a [u8]) -> Row<'a> {
         Row::new(line, &self.decoded, &self.spans)
     }
@@ -158,10 +186,55 @@ impl JsonFields {
     /// Reads the first `want` columns of a record.
     #[inline]
     pub(crate) fn read(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
-        if self.read_in_order(line, header, want) {
-            return Ok(());
+        let known = want.min(header.first);
+        if !self.read_in_order(line, header, known) {
+            self.read_any(line, header, known).map_err(|_| Error::InvalidJson)?;
         }
-        self.read_any(line, header, want).map_err(|_| Error::InvalidJson)
+        if want > known {
+            self.read_extra(line, header).map_err(|_| Error::InvalidJson)?;
+        }
+        Ok(())
+    }
+
+    fn read_extra(&mut self, line: &[u8], header: &JsonHeader) -> Result<()> {
+        self.seen.resize(header.extra().len(), false);
+        for (i, name) in header.extra().iter().enumerate() {
+            let mut found = None;
+            self.find(line, object_start(line)?, 1, name, &mut found)?;
+            self.seen[i] |= found.is_some();
+            self.spans.push(found.unwrap_or(Span::EMPTY));
+        }
+        Ok(())
+    }
+
+    /// Searches the object at `open` for `name`, which may lead into the objects
+    /// inside it. Returns the position after the object.
+    fn find(&mut self, line: &[u8], open: usize, depth: usize, name: &[u8], found: &mut Option<Span>) -> Result<usize> {
+        let mut pos = open + 1;
+        loop {
+            let (start, end, colon) = match next_member(line, pos)? {
+                Member::End(after) => return Ok(after),
+                Member::At(start, end, colon) => (start, end, colon),
+            };
+            let key = read_string(line, start, end, &mut self.decoded)?;
+            let rest = name.strip_prefix(Row::new(line, &self.decoded, &[]).resolve(key));
+            let (value, after) = read_value(line, colon, depth, &mut self.decoded)?;
+            pos = after;
+            let span = match value {
+                Value::Text(span) => span,
+                Value::Null => Span::EMPTY,
+                Value::Object(at) => {
+                    pos = match rest {
+                        Some([b'.', inside @ ..]) if depth < MAX_DEPTH => self.find(line, at, depth + 1, inside, found)?,
+                        _ => self.object(line, at, depth + 1, None)?,
+                    };
+                    Span::line(at, pos)
+                }
+            };
+            if rest == Some(b"") {
+                *found = Some(span);
+            }
+        }
     }
 
     /// Reads a record whose keys come in header order, without escapes. `false`
@@ -169,6 +242,7 @@ impl JsonFields {
     #[inline]
     fn read_in_order(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> bool {
         self.spans.clear();
+        self.decoded.clear();
         want <= header.plain && self.try_in_order(line, &header.steps[..want]).is_some()
     }
 
@@ -257,7 +331,7 @@ impl JsonFields {
     fn read_any(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
         self.decoded.clear();
         self.spans.clear();
-        self.spans.resize(header.names.len(), Span::EMPTY);
+        self.spans.resize(header.first, Span::EMPTY);
         self.object(line, object_start(line)?, 1, Some(&header.root))?;
         self.spans.truncate(want);
         Ok(())
@@ -602,6 +676,24 @@ mod tests {
         assert_eq!(read(NESTED, r#"{"id":1,"u":{"new":1,"z":2}}"#).unwrap(), [""; 7]);
         // An object where the first record has a plain value is kept as text.
         assert_eq!(read(AB, r#"{"a":{"x": "}"},"b":[ 1, "]" ]}"#).unwrap(), [r#"{"x": "}"}"#, r#"[ 1, "]" ]"#]);
+    }
+
+    #[test]
+    fn columns_that_are_not_in_the_first_record() {
+        let mut h = JsonHeader::parse(br#"{"a":1,"u":{"id":1}}"#).unwrap();
+        h.add_columns(&["u.new", "x.y.z", "u"].map(|n| n.as_bytes().to_vec()));
+        let mut f = JsonFields::default();
+        let mut read = |line: &str| {
+            f.read(line.as_bytes(), &h, h.names.len()).unwrap();
+            (texts(&f, line), f.seen_all(&h))
+        };
+        let row = |fields: [&str; 5]| fields.map(String::from).to_vec();
+        assert_eq!(read(r#"{"a":1,"u":{"id":2}}"#), (row(["1", "2", "", "", r#"{"id":2}"#]), false));
+        assert_eq!(read(r#"{"a":1,"u":{"id":2,"new":"\u0041"},"x":{"y":3}}"#), (row(["1", "2", "A", "", r#"{"id":2,"new":"\u0041"}"#]), false));
+        // A key may have dots itself. `null` counts as being there.
+        assert_eq!(read(r#"{"x.y":{"z":7},"u":null}"#), (row(["", "", "", "7", ""]), true));
+        assert_eq!(read(r#"{"x":{"y.z":[8]},"xx":{"y":1}}"#), (row(["", "", "", "[8]", ""]), true));
+        assert_eq!(f.read(br#"{"a":1,"u":{"id":2},"x":{"y" 1}}"#, &h, 5), Err(Error::InvalidJson));
     }
 
     #[test]

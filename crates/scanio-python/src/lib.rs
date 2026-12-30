@@ -42,15 +42,22 @@ unsafe fn bytes<'a>(p: *const c_char, len: usize) -> &'a [u8] {
 
 /// Runs `f`. An error or a panic is written to `error` and `failed` returned.
 unsafe fn guard<T>(failed: T, error: *mut c_char, size: usize, f: impl FnOnce() -> Result<T>) -> T {
-    let name = match catch_unwind(AssertUnwindSafe(f)) {
+    guard_named(failed, error, size, &[], f)
+}
+
+/// Like [`guard`], for a scan with extra columns: if one of them is in no record,
+/// the message has their names.
+unsafe fn guard_named<T>(failed: T, error: *mut c_char, size: usize, extra: &[Vec<u8>], f: impl FnOnce() -> Result<T>) -> T {
+    let mut message = match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(v)) => return v,
-        Ok(Err(e)) => e.name(),
-        Err(_) => "InternalError",
+        Ok(Err(e)) => core::describe_error(e, extra),
+        Err(_) => "InternalError".to_owned(),
     };
-    if name.len() < size {
-        ptr::copy_nonoverlapping(name.as_ptr(), error.cast(), name.len());
-        error.add(name.len()).write(0);
+    while message.len() >= size {
+        message.pop();
     }
+    ptr::copy_nonoverlapping(message.as_ptr(), error.cast(), message.len());
+    error.add(message.len()).write(0);
     failed
 }
 
@@ -208,6 +215,10 @@ fn parse_options(text: &[u8]) -> Result<QueryOptions> {
             "columns" | "limit" | "max_column" if value.is_null() => {}
             "columns" => o.columns = Some(value.as_array()?.iter().map(Json::as_usize).collect::<Result<_>>()?),
             "limit" => o.limit = Some(value.as_usize()?),
+            "extra_columns" => {
+                let names = value.as_array()?.iter().map(|n| Ok(n.as_str()?.as_bytes().to_vec()));
+                o.extra_columns = names.collect::<Result<_>>()?;
+            }
             "max_column" => o.stop_after_column = Some(value.as_usize()?),
             _ => return Err(Error::UnknownField),
         }
@@ -243,8 +254,7 @@ fn parse_predicate(json: &Json) -> Result<Predicate> {
 pub struct QueryHandle {
     query: Query,
     path: PathBuf,
-    predicates: Vec<Predicate>,
-    negate: bool,
+    options: QueryOptions,
 }
 
 #[no_mangle]
@@ -252,13 +262,12 @@ pub unsafe extern "C" fn py_query_open(path: *const c_char, n: usize, options: *
     guard(ptr::null_mut(), error, ERROR_BUFFER, || {
         let options = parse_options(bytes(options, m))?;
         let path = path_from_bytes(bytes(path, n))?;
-        let (predicates, negate) = (options.predicates.clone(), options.negate);
-        let query = Query::open(&path, options)?;
+        let query = Query::open(&path, options.clone())?;
         let columns = query.columns().unwrap_or_default().iter().copied();
-        if core::last_column(&predicates, columns).is_some_and(|c| c >= query.header().len()) {
+        if core::last_column(&options.predicates, columns).is_some_and(|c| c >= query.header().len()) {
             return Err(Error::UnknownColumn);
         }
-        Ok(boxed(QueryHandle { query, path, predicates, negate }))
+        Ok(boxed(QueryHandle { query, path, options }))
     })
 }
 
@@ -269,15 +278,12 @@ pub unsafe extern "C" fn py_query_close(q: *mut QueryHandle) {
 
 #[no_mangle]
 pub unsafe extern "C" fn py_query_ncols(q: *mut QueryHandle) -> usize {
-    let q = &(*q).query;
-    q.columns().map_or(q.header().len(), <[usize]>::len)
+    (*q).query.names().len()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn py_query_name(q: *mut QueryHandle, i: usize) -> Slice {
-    let q = &(*q).query;
-    let column = q.columns().map_or(i, |c| c.get(i).copied().unwrap_or(i));
-    q.header().get(column).map_or(&[][..], Vec::as_slice).into()
+    (*q).query.names().get(i).copied().unwrap_or_default().into()
 }
 
 /// The size of `s` as JSON text. Batches are cut by this, so that they hold the
@@ -314,8 +320,8 @@ fn errors_size(v: &Validator) -> usize {
 /// 1 there may be more rows, 0 that was the last batch, -1 error.
 #[no_mangle]
 pub unsafe extern "C" fn py_query_next(q: *mut QueryHandle, max_rows: usize, target: usize, context: *mut c_void, emit: Emit, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let q = &mut (*q).query;
+    let QueryHandle { query: q, options, .. } = &mut *q;
+    guard_named(-1, error, ERROR_BUFFER, &options.extra_columns, || {
         let mut out = Emitter::new(context, emit);
         let mut size = 1;
         for i in 0..max_rows {
@@ -343,10 +349,16 @@ pub unsafe extern "C" fn py_count_rows_parallel(path: *const c_char, n: usize, o
 
 #[no_mangle]
 pub unsafe extern "C" fn py_count_rows_where_parallel(path: *const c_char, n: usize, options: *const c_char, m: usize, out: *mut u64, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let o = parse_options(bytes(options, m))?;
-        let path = path_from_bytes(bytes(path, n))?;
-        *out = parallel::count_rows_where(path, b',', &o.predicates, o.negate, 0)? as u64;
+    let mut o = QueryOptions::default();
+    let parsed = guard(-1, error, ERROR_BUFFER, || {
+        o = parse_options(bytes(options, m))?;
+        Ok(0)
+    });
+    if parsed != 0 {
+        return parsed;
+    }
+    guard_named(-1, error, ERROR_BUFFER, &o.extra_columns, || {
+        *out = parallel::count_rows_where(path_from_bytes(bytes(path, n))?, &o, 0)? as u64;
         Ok(0)
     })
 }
@@ -380,8 +392,8 @@ fn check_column(q: &Query, column: usize) -> Result<()> {
 
 #[no_mangle]
 pub unsafe extern "C" fn py_query_aggregate(q: *mut QueryHandle, column: usize, out: *mut CAggregate, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let q = &mut (*q).query;
+    let QueryHandle { query: q, options, .. } = &mut *q;
+    guard_named(-1, error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, column)?;
         *out = (&core::aggregate(q, column)?).into();
         Ok(0)
@@ -390,8 +402,8 @@ pub unsafe extern "C" fn py_query_aggregate(q: *mut QueryHandle, column: usize, 
 
 #[no_mangle]
 pub unsafe extern "C" fn py_group_by(q: *mut QueryHandle, group_column: usize, agg_column: usize, error: *mut c_char) -> *mut Groups {
-    guard(ptr::null_mut(), error, ERROR_BUFFER, || {
-        let q = &mut (*q).query;
+    let QueryHandle { query: q, options, .. } = &mut *q;
+    guard_named(ptr::null_mut(), error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, group_column)?;
         check_column(q, agg_column)?;
         Ok(boxed(core::group_by(q, group_column, agg_column)?))
@@ -401,7 +413,7 @@ pub unsafe extern "C" fn py_group_by(q: *mut QueryHandle, group_column: usize, a
 #[no_mangle]
 pub unsafe extern "C" fn py_group_by_parallel(path: *const c_char, n: usize, group_column: usize, agg_column: usize, error: *mut c_char) -> *mut Groups {
     guard(ptr::null_mut(), error, ERROR_BUFFER, || {
-        Ok(boxed(parallel::group_by(path_from_bytes(bytes(path, n))?, b',', group_column, agg_column, 0)?))
+        Ok(boxed(parallel::group_by(path_from_bytes(bytes(path, n))?, &QueryOptions::default(), group_column, agg_column, 0)?))
     })
 }
 
@@ -432,8 +444,8 @@ pub unsafe extern "C" fn py_group_by_close(g: *mut Groups) {
 /// With `top` the best `k` rows and their keys, otherwise all rows.
 #[no_mangle]
 pub unsafe extern "C" fn py_query_sort(q: *mut QueryHandle, column: usize, k: usize, descending: c_int, top: c_int, context: *mut c_void, emit: Emit, error: *mut c_char) -> c_int {
-    guard(-1, error, ERROR_BUFFER, || {
-        let q = &mut (*q).query;
+    let QueryHandle { query: q, options, .. } = &mut *q;
+    guard_named(-1, error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, column)?;
         let mut out = Emitter::new(context, emit);
         if top != 0 {
@@ -451,9 +463,9 @@ pub unsafe extern "C" fn py_query_sort(q: *mut QueryHandle, column: usize, k: us
 
 #[no_mangle]
 pub unsafe extern "C" fn py_columnar(q: *mut QueryHandle, error: *mut c_char) -> *mut parallel::Columns {
-    guard(ptr::null_mut(), error, ERROR_BUFFER, || {
-        let q = &*q;
-        Ok(boxed(parallel::scan_columns(&q.path, b',', &q.predicates, q.negate, 0)?))
+    let q = &*q;
+    guard_named(ptr::null_mut(), error, ERROR_BUFFER, &q.options.extra_columns, || {
+        Ok(boxed(parallel::scan_columns(&q.path, &q.options, 0)?))
     })
 }
 

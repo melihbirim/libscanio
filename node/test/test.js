@@ -573,6 +573,31 @@ async function main() {
   }
   fs.rmSync(groupDir, {recursive: true});
 
+  // A column that is named works if any record has it. A typo is an error.
+  const lateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'libscanio-late-'));
+  const late = ['{"id":1}', '{"id":2,"new":{"x":5}}'];
+  for (const [suffix, text] of [['ndjson', late.join('\n')], ['json', `[${late}]`]]) {
+    const file = path.join(lateDir, `late.${suffix}`);
+    fs.writeFileSync(file, text);
+    check(`late column ${suffix}: columns`, await collect(libscanio.scan(file, {columns: ['id', 'new.x']})), [{id: '1', 'new.x': ''}, {id: '2', 'new.x': '5'}]);
+    check(`late column ${suffix}: where`, await collect(libscanio.scan(file, {where: 'new.x = 5'})), [{id: '2'}]);
+    check(`late column ${suffix}: count`, libscanio.count(file, 'new.x = 5'), 1);
+    check(`late column ${suffix}: aggregate`, libscanio.aggregate(file, 'new.x').sum, 5);
+    for (const [name, call] of [
+      ['scan', () => collect(libscanio.scan(file, {columns: ['usr.id']}))],
+      ['count', () => libscanio.count(file, 'usr.id = 1')],
+      ['aggregate', () => libscanio.aggregate(file, 'usr.id')],
+      ['groupBy', () => libscanio.groupBy(file, 'usr.id', 'id')],
+      ['topk', () => libscanio.topk(file, 'usr.id', 1)],
+      ['orderBy', () => libscanio.orderBy(file, 'usr.id')],
+    ]) {
+      let message = 'no error';
+      try { await call(); } catch (e) { message = e.message; }
+      check(`late column ${suffix}: typo in ${name}`, message.includes("'usr.id'"), true);
+    }
+  }
+  fs.rmSync(lateDir, {recursive: true});
+
   console.log(`\n${passed}/${total} Node binding tests passed`);
   process.exit(passed === total ? 0 : 1);
 }
