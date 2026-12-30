@@ -37,6 +37,37 @@ function addon() {
   return _addon;
 }
 
+const KINDS = {
+  string: ['a string', (v) => typeof v === 'string'],
+  integer: ['an integer', Number.isInteger],
+  boolean: ['true or false', (v) => typeof v === 'boolean'],
+  object: ['an object', (v) => typeof v === 'object' && !Array.isArray(v)],
+  strings: ['an array of strings', (v) => Array.isArray(v) && v.every((s) => typeof s === 'string')],
+};
+
+/** Throws a TypeError if an argument is given and is not of its kind.
+ * Without this, `limit: '10'` would be 0 and `negate: 1` would be ignored.
+ * `null` and `undefined` mean "not given".
+ */
+function check(kind, args) {
+  const [wanted, test] = KINDS[kind];
+  for (const [name, value] of Object.entries(args)) {
+    if (value === null || value === undefined || test(value)) continue;
+    const got = Array.isArray(value) ? 'an array' : typeof value === 'number' ? String(value) : `type ${typeof value}`;
+    throw new TypeError(`${name} must be ${wanted}, got ${got}`);
+  }
+}
+
+function checkScanOptions(filePath, options) {
+  check('string', { filePath });
+  check('object', { options });
+  const { columns, where, limit, negate, asObjects } = options;
+  check('strings', { columns });
+  check('string', { where });
+  check('integer', { limit });
+  check('boolean', { negate, asObjects });
+}
+
 function call(fn, ...args) {
   try {
     return fn(...args);
@@ -60,6 +91,7 @@ function zipRow(names, values) {
 
 /** Column names, in header order. Doesn't scan any rows. */
 function schema(filePath) {
+  check('string', { filePath });
   return JSON.parse(call(addon().schemaJson, filePath));
 }
 
@@ -73,6 +105,9 @@ function schema(filePath) {
  * nothing, because the negation of "keep everything" is "keep none".
  */
 function count(filePath, where = null, options = {}) {
+  check('string', { filePath, where });
+  check('object', { options });
+  check('boolean', { negate: options.negate });
   return Number(call(addon().countJson, filePath, where, options.negate ?? false));
 }
 
@@ -82,6 +117,7 @@ function count(filePath, where = null, options = {}) {
  * numeric value was ever seen (count === 0).
  */
 function aggregate(filePath, column, where = null) {
+  check('string', { filePath, column, where });
   // `has_values` is a C-ABI detail: C structs have no null, so the ABI
   // reports emptiness in a side flag that the addon faithfully mirrors
   // into its JSON. The addon already nulls min/max/avg when it is false,
@@ -102,6 +138,7 @@ function aggregate(filePath, column, where = null) {
  * ROADMAP.md for real numbers against DuckDB/Polars/PyArrow.
  */
 function groupBy(filePath, groupColumn, aggColumn, where = null) {
+  check('string', { filePath, groupColumn, aggColumn, where });
   return JSON.parse(call(addon().groupByJson, filePath, groupColumn, aggColumn, where));
 }
 
@@ -120,6 +157,7 @@ function groupBy(filePath, groupColumn, aggColumn, where = null) {
  * here rather than vanishing from both halves.
  */
 async function* scan(filePath, options = {}) {
+  checkScanOptions(filePath, options);
   const { columns, where, limit, negate = false } = options;
   const columnsJson = columns ? JSON.stringify(columns) : null;
   const { handle, namesJson } = call(addon().openScan, filePath, where ?? null, columnsJson, limit ?? -1, negate);
@@ -149,6 +187,7 @@ async function* scan(filePath, options = {}) {
  * @returns {Array<Array<string>> | Array<Object>}
  */
 function scanArray(filePath, options = {}) {
+  checkScanOptions(filePath, options);
   const { columns, where, limit, asObjects, negate = false } = options;
   const columnsJson = columns ? JSON.stringify(columns) : null;
   const { names, rows } = JSON.parse(
@@ -164,6 +203,9 @@ function scanArray(filePath, options = {}) {
  * sort value.
  */
 function topk(filePath, column, k, where = null, descending = true) {
+  check('string', { filePath, column, where });
+  check('integer', { k });
+  check('boolean', { descending });
   const { names, rows, keys } = JSON.parse(call(addon().topkJson, filePath, column, k, where, descending));
   return rows.map((r, i) => ({ ...zipRow(names, r), _key: keys[i] }));
 }
@@ -175,6 +217,8 @@ function topk(filePath, column, k, where = null, descending = true) {
  * size, same tradeoff aggregate()/topk() already accept.
  */
 function orderBy(filePath, column, where = null, descending = false) {
+  check('string', { filePath, column, where });
+  check('boolean', { descending });
   const { names, rows } = JSON.parse(call(addon().orderByJson, filePath, column, where, descending));
   return rows.map((r) => zipRow(names, r));
 }
@@ -189,6 +233,7 @@ function orderBy(filePath, column, where = null, descending = false) {
  * number. Each numeric column costs its own full scan.
  */
 async function profile(filePath, sampleLimit = 1) {
+  check('integer', { sampleLimit });
   const cols = schema(filePath);
   const totalRows = count(filePath);
 
@@ -249,6 +294,7 @@ function inferColumnType(values) {
  * that changes shape further down won't be caught.
  */
 async function describe(filePath, sampleSize = 1000) {
+  check('integer', { sampleSize });
   const cols = schema(filePath);
   const sampleRows = [];
   for await (const row of scan(filePath, { limit: sampleSize })) sampleRows.push(row);
@@ -295,7 +341,10 @@ async function describe(filePath, sampleSize = 1000) {
  *                  rule: string, value: string}>, ok: boolean}}
  */
 function validate(filePath, schema, options = {}) {
+  check('string', { filePath });
+  check('object', { schema, options });
   const { maxErrors = 100 } = options;
+  check('integer', { maxErrors });
   const raw = JSON.parse(call(addon().validateJson, filePath, JSON.stringify(schema), maxErrors));
   return {
     rowsTotal: raw.rows_total,
@@ -325,6 +374,8 @@ function validate(filePath, schema, options = {}) {
  *     }
  */
 async function* validateIter(filePath, schema) {
+  check('string', { filePath });
+  check('object', { schema });
   const { handle, namesJson } = call(addon().openValidator, filePath, JSON.stringify(schema));
   const names = JSON.parse(namesJson);
   try {
@@ -356,7 +407,9 @@ async function* validateIter(filePath, schema) {
  * to a real import's intent than the default of marking none.
  */
 async function inferSchema(filePath, options = {}) {
+  check('object', { options });
   const { sampleSize = 1000, required = false } = options;
+  check('boolean', { required });
   const out = {};
   for (const col of await describe(filePath, sampleSize)) {
     const rule = {};
@@ -381,6 +434,7 @@ function checkBatchOptions(batchSize, targetBytes) {
  * A malformed row fails its entire batch, with no partial batch yielded.
  */
 async function* scanBatches(filePath, options = {}) {
+  checkScanOptions(filePath, options);
   const { columns, where, limit, negate = false, batchSize = 1024,
     targetBytes = 1048576, asObjects = true } = options;
   checkBatchOptions(batchSize, targetBytes);
@@ -400,7 +454,10 @@ async function* scanBatches(filePath, options = {}) {
  * asObjects:false returns array rows. Batch ownership/errors match scanBatches.
  */
 async function* validateBatches(filePath, schema, options = {}) {
+  check('string', { filePath });
+  check('object', { schema, options });
   const { batchSize = 1024, targetBytes = 1048576, asObjects = true } = options;
+  check('boolean', { asObjects });
   checkBatchOptions(batchSize, targetBytes);
   const { handle, namesJson } = call(addon().openValidator, filePath, JSON.stringify(schema));
   try {
@@ -418,6 +475,8 @@ async function* validateBatches(filePath, schema, options = {}) {
  * need JavaScript processing. This call is synchronous, like validate().
  */
 function validateToFiles(filePath, schema, acceptedPath, rejectedPath) {
+  check('string', { filePath, acceptedPath, rejectedPath });
+  check('object', { schema });
   return JSON.parse(call(addon().validateToFiles, filePath, JSON.stringify(schema), acceptedPath, rejectedPath));
 }
 

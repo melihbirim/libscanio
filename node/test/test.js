@@ -598,6 +598,61 @@ async function main() {
   }
   fs.rmSync(lateDir, {recursive: true});
 
+  // An argument of the wrong type is an error, not an empty or a missing one.
+  const typed = path.join(os.tmpdir(), `libscanio_test_types_${process.pid}.csv`);
+  fs.writeFileSync(typed, 'a,b\n1,2\n3,4\n');
+  const outs = [`${typed}.good`, `${typed}.bad`];
+  const L = libscanio;
+  const wrong = {
+    'filePath must be a string': [
+      () => L.schema(5), () => L.count({}), () => L.aggregate(5, 'a'), () => L.groupBy(5, 'a', 'b'), () => collect(L.scan(5)),
+      () => L.scanArray(5), () => L.topk(5, 'a', 1), () => L.orderBy(5, 'a'), () => L.profile(5), () => L.describe(5),
+      () => L.validate(5, {}), () => collect(L.validateIter(5, {})), () => L.inferSchema(5), () => collect(L.scanBatches(5)),
+      () => collect(L.validateBatches(5, {})), () => L.validateToFiles(5, {}, ...outs)],
+    'where must be a string': [
+      () => L.count(typed, 5), () => L.count(typed, {negate: true}), () => L.aggregate(typed, 'a', 5), () => L.groupBy(typed, 'a', 'b', []),
+      () => collect(L.scan(typed, {where: 5})), () => L.scanArray(typed, {where: false}), () => L.topk(typed, 'a', 1, true),
+      () => L.orderBy(typed, 'a', true), () => collect(L.scanBatches(typed, {where: 0}))],
+    'column must be a string': [() => L.aggregate(typed, 0), () => L.topk(typed, 0, 1), () => L.orderBy(typed, 0)],
+    'groupColumn must be a string': [() => L.groupBy(typed, 0, 'b')],
+    'aggColumn must be a string': [() => L.groupBy(typed, 'a', 1)],
+    'columns must be an array of strings': [
+      () => collect(L.scan(typed, {columns: 'a'})), () => L.scanArray(typed, {columns: [0]}), () => collect(L.scanBatches(typed, {columns: {a: 1}}))],
+    'limit must be an integer': [
+      () => collect(L.scan(typed, {limit: '1'})), () => L.scanArray(typed, {limit: 1.5}), () => L.scanArray(typed, {limit: Infinity}),
+      () => L.scanArray(typed, {limit: 1n}), () => collect(L.scanBatches(typed, {limit: NaN}))],
+    'k must be an integer': [() => L.topk(typed, 'a', '1')],
+    'sampleLimit must be an integer': [() => L.profile(typed, '1')],
+    'sampleSize must be an integer': [() => L.describe(typed, '1'), () => L.inferSchema(typed, {sampleSize: '1'})],
+    'maxErrors must be an integer': [() => L.validate(typed, {}, {maxErrors: '1'})],
+    'negate must be true or false': [
+      () => L.count(typed, 'a = 1', {negate: 1}), () => collect(L.scan(typed, {negate: 'false'})), () => L.scanArray(typed, {negate: 0}),
+      () => collect(L.scanBatches(typed, {negate: 1}))],
+    'descending must be true or false': [() => L.topk(typed, 'a', 1, null, 'asc'), () => L.orderBy(typed, 'a', null, 1)],
+    'asObjects must be true or false': [() => L.scanArray(typed, {asObjects: 1}), () => collect(L.validateBatches(typed, {}, {asObjects: 0}))],
+    'required must be true or false': [() => L.inferSchema(typed, {required: 'yes'})],
+    'options must be an object': [
+      () => L.count(typed, null, true), () => collect(L.scan(typed, 'a = 1')), () => L.scanArray(typed, ['a']), () => L.validate(typed, {}, 5),
+      () => L.inferSchema(typed, 5), () => collect(L.scanBatches(typed, 5)), () => collect(L.validateBatches(typed, {}, 5))],
+    'schema must be an object': [
+      () => L.validate(typed, '{}'), () => collect(L.validateIter(typed, [])), () => collect(L.validateBatches(typed, 5)),
+      () => L.validateToFiles(typed, '{}', ...outs)],
+    'acceptedPath must be a string': [() => L.validateToFiles(typed, {}, 1, outs[1])],
+    'rejectedPath must be a string': [() => L.validateToFiles(typed, {}, outs[0], 1)],
+  };
+  for (const [message, calls] of Object.entries(wrong)) {
+    for (const f of calls) {
+      let got = 'no error';
+      try { await f(); } catch (e) { got = `${e.constructor.name}: ${e.message}`; }
+      check(`wrong type: ${String(f).slice(6)}`, got.startsWith(`TypeError: ${message}, got `) || got, true);
+    }
+  }
+  check('wrong type: no output files are left', outs.some((f) => fs.existsSync(f)), false);
+  const none = {columns: null, where: undefined, limit: null, negate: undefined, asObjects: null};
+  check('null and undefined mean not given', L.scanArray(typed, none), [['1', '2'], ['3', '4']]);
+  check('a negative limit means no limit', L.scanArray(typed, {limit: -1}).length, 2);
+  fs.unlinkSync(typed);
+
   console.log(`\n${passed}/${total} Node binding tests passed`);
   process.exit(passed === total ? 0 : 1);
 }

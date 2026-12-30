@@ -15,7 +15,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Every core for `topk`, `aggregate`, `group_by` and `scan_array` in every format, with the results of one thread to the last bit. `scan`, and `scan_array` with a limit, stay on one thread.
 - [x] Every core for validation: outcome, report and files, with the results of one thread.
 - [x] Every core for `order_by`, also with the results of one thread.
-- [ ] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
+- [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
 
@@ -37,6 +37,7 @@ Correctness first, then speed.
 - The Node.js addon uses `napi-rs`.
 - Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon.
 - `unsafe` only at the C boundary.
+- `scan`, `scan_array` and `aggregate` do not notice a mistake such as `{"a":1,"c" 3}` in a JSON record behind the last column they need, unless the record does not end. A filtered `count`, `group_by`, `topk` and validation do. Kept: checking it everywhere doubles the time of `aggregate` and `scan_array` on NDJSON (1M rows, 4 cores: 0.2 s to 0.4 s).
 
 ## Known differences from the Zig version
 
@@ -55,6 +56,7 @@ Correctness first, then speed.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
 - A JSON array that is cut off in the middle of a record is an error everywhere, and text after its closing `]` is ignored everywhere. Zig did so only in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
 - A CSV quote that does not end is an error everywhere but in a plain `count`, also behind the last column that is needed. Zig did not look there.
+- In Node.js, an argument of the wrong type is a `TypeError`. Zig treated it as empty, 0 or missing, so `limit: '10'` returned no rows.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
 - A JSON column that the first record lacks can be named in a query. It is an `UnknownColumn` error at the end of the scan if no record has it. Zig knew only the columns of the first record.
 - White space after a JSON number or literal is never part of the value. Zig kept a tab or a newline.
@@ -64,5 +66,4 @@ Correctness first, then speed.
 
 ## Open questions
 
-- In the Node.js package, an argument of the wrong type (`where: 5`) is treated as missing. Kept as it was. Should it be an error?
-- `scan`, `scan_array` and `aggregate` do not notice a mistake such as `{"a":1,"c" 3}` in a JSON record behind the last column they need, unless the record does not end. A filtered `count`, `group_by`, `topk` and validation do. Checking it everywhere doubles the time of `aggregate` and `scan_array` on NDJSON (1M rows, 4 cores: 0.2 s to 0.4 s).
+None.
