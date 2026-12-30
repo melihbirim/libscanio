@@ -14,6 +14,12 @@ it does not exist, and timed), while libscanio still reads the CSV:
 
     python3 bench/compare.py trips.csv --parquet trips.parquet
 
+With --convert, every other engine converts the CSV to Parquet itself and then reads
+its own copy. The first row of the table is the conversion, and the last column says
+after how many runs of a query converting has paid off:
+
+    python3 bench/compare.py trips.csv --convert /some/directory --engines libscanio,duckdb,polars,pyarrow
+
 With --ndjson, every engine reads an NDJSON copy (made first if it does not exist):
 
     python3 bench/compare.py trips.csv --ndjson trips.ndjson
@@ -23,6 +29,7 @@ Needs: pip install duckdb polars pyarrow pandas, and the built Python extension.
 import argparse
 import importlib.metadata
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -282,16 +289,41 @@ def make_ndjson(source, target):
     os.replace(f"{target}.tmp", target)
 
 
-def make_parquet(source, target):
-    """One copy for all engines, with the columns the queries compute on typed."""
+TYPES = {"rate_code_id": "INTEGER", "passenger_count": "INTEGER", "trip_distance": "DOUBLE", "total_amount": "DOUBLE"}
+
+
+def convert_duckdb(source, target, codec):
+    make_parquet(source, target, codec)
+
+
+def convert_polars(source, target, codec):
+    import polars as pl
+    types = {"INTEGER": pl.Int32, "DOUBLE": pl.Float64}
+    typed = [pl.col(c).cast(types[t], strict=False) for c, t in TYPES.items()]
+    pl.scan_csv(source, infer_schema=False).with_columns(typed).sink_parquet(target, compression=codec)
+
+
+def convert_pyarrow(source, target, codec):
+    import pyarrow as pa
+    import pyarrow.csv as pacsv
+    import pyarrow.parquet as pq
+    types = {"INTEGER": pa.int32(), "DOUBLE": pa.float64()}
+    types = dict.fromkeys(header(source), pa.string()) | {c: types[t] for c, t in TYPES.items()}
+    with pacsv.open_csv(source, convert_options=pacsv.ConvertOptions(column_types=types)) as reader:
+        with pq.ParquetWriter(target, reader.schema, compression=codec) as writer:
+            for batch in reader:
+                writer.write_batch(batch)
+
+
+def make_parquet(source, target, codec="zstd"):
+    """A copy with the columns the queries compute on typed."""
     import duckdb
     columns = ", ".join(f"'{name}': 'VARCHAR'" for name in header(source))
-    types = {"rate_code_id": "INTEGER", "passenger_count": "INTEGER", "trip_distance": "DOUBLE", "total_amount": "DOUBLE"}
-    casts = ", ".join(f"try_cast({c} AS {t}) AS {c}" for c, t in types.items())
+    casts = ", ".join(f"try_cast({c} AS {t}) AS {c}" for c, t in TYPES.items())
     start = time.perf_counter()
     duckdb.connect().execute(
         f"COPY (SELECT * REPLACE ({casts}) FROM read_csv('{source}', header=true, auto_detect=false, delim=',', "
-        f"quote='\"', escape='\"', columns={{{columns}}})) TO '{target}.tmp' (FORMAT parquet, COMPRESSION zstd)")
+        f"quote='\"', escape='\"', columns={{{columns}}})) TO '{target}.tmp' (FORMAT parquet, COMPRESSION {codec})")
     os.replace(f"{target}.tmp", target)
     return time.perf_counter() - start
 
@@ -340,10 +372,50 @@ def child(engine, query, path):
     print(json.dumps([seconds, peak, answer(query, result)]))
 
 
+def convert(engine, source, target, codec):
+    start = time.perf_counter()
+    globals()[f"convert_{engine}"](source, target, codec)
+    print(json.dumps([time.perf_counter() - start, peak_mb()]))
+
+
+def convert_all(a, engines):
+    """Each engine's own copy, and what it took to make: the faster of two codecs."""
+    copies, costs = {}, {}
+    for e in engines:
+        if e == "libscanio":
+            continue
+        for codec in ("snappy", "zstd"):
+            target, runs = os.path.join(a.convert, f"{e}.{codec}.parquet"), []
+            for _ in range(a.rounds):
+                if os.path.exists(target):
+                    os.remove(target)
+                out = subprocess.run([sys.executable, __file__, "--convert-child", e, a.path, target, codec],
+                                     capture_output=True, text=True, check=True)
+                runs.append(json.loads(out.stdout))
+            cost = statistics.median(s for s, _ in runs), max(m for _, m in runs)
+            print(f"{e} {codec}: {cost[0]:.3f} s, {cost[1]:.0f} MB, file {os.path.getsize(target) / 1e6:.0f} MB", flush=True)
+            if e in costs and costs[e] <= cost:
+                os.remove(target)
+                continue
+            if e in copies:
+                os.remove(copies[e])
+            copies[e], costs[e] = target, cost
+    return copies, costs
+
+
+def pays_off(costs, medians):
+    """The fewest runs after which converting first and then querying was faster."""
+    ours = medians.get("libscanio")
+    runs = {e: math.floor(costs[e][0] / (ours - medians[e])) + 1 for e in costs if ours and e in medians and medians[e] < ours}
+    best = min(runs, key=runs.get, default=None)
+    return f"{runs[best]} ({best})" if best else "never"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("path")
     p.add_argument("--parquet", help="let the other engines read this Parquet copy")
+    p.add_argument("--convert", metavar="DIR", help="let the other engines convert the CSV and read their own copy")
     p.add_argument("--ndjson", help="let every engine read this NDJSON copy")
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--engines", default=",".join(ENGINES))
@@ -362,12 +434,17 @@ def main():
         print(f"libscanio reads CSV; the others read Parquet ({os.path.getsize(a.parquet) / 1e6:.0f} MB). {converted}")
     print(f"{os.path.getsize(a.path) / 1e6:.0f} MB, {os.cpu_count()} cores, Python {sys.version.split()[0]},",
           ", ".join(f"{e} {v}" for e, v in versions.items()), f"\nmedian of {a.rounds}: seconds / peak MB\n")
-    print("| query |", " | ".join(engines), "|\n|---" + "|---" * len(engines) + "|")
+    copies, costs = convert_all(a, engines) if a.convert else ({}, {})
+    last = ["converting pays off after"] if a.convert else []
+    print("\n| query |" if a.convert else "| query |", " | ".join(engines + last), "|\n|---" + "|---" * len(engines + last) + "|")
+    if a.convert:
+        print("| conversion to Parquet |", " | ".join(f"{costs[e][0]:.3f} / {costs[e][1]:.0f}" if e in costs else "-" for e in engines), "| |")
     for query in a.queries.split(","):
         runs, answers = {e: [] for e in engines}, {}
         for round_ in range(a.rounds + 1):
             for e in engines:
-                out = subprocess.run([sys.executable, __file__, "--child", e, query, a.parquet if a.parquet and e != "libscanio" else a.path], capture_output=True, text=True)
+                path = copies.get(e) or (a.parquet if a.parquet and e != "libscanio" else a.path)
+                out = subprocess.run([sys.executable, __file__, "--child", e, query, path], capture_output=True, text=True)
                 if out.returncode:
                     answers[e] = "failed: " + (out.stderr.strip().splitlines() or [f"signal {-out.returncode}"])[-1]
                     continue
@@ -381,6 +458,8 @@ def main():
             continue
         cells = [f"{statistics.median(s for s, _ in runs[e]):.3f} / {max(m for _, m in runs[e]):.0f}" if runs[e]
                  else str(answers[e]) for e in engines]
+        if a.convert:
+            cells.append(pays_off(costs, {e: statistics.median(s for s, _ in r) for e, r in runs.items() if r}))
         print(f"| {QUERIES[query]} |", " | ".join(cells), "|", flush=True)
     sys.exit(failed)
 
@@ -388,5 +467,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--child"]:
         child(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--convert-child"]:
+        convert(*sys.argv[2:])
     else:
         main()
