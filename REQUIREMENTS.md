@@ -72,7 +72,7 @@ Correctness first, then speed.
 - The Node.js addon uses `napi-rs`.
 - Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon, `terminal_size` in the command.
 - `unsafe` only at the C boundary.
-- Every JSON record is checked to its end, whatever a query needs of it, and so are the commas between the objects of a list and what follows the list ([issue 11](https://github.com/melihbirim/libscanio/issues/11)). Correctness comes first, and DuckDB does it too. Only a plain `count` of lines does not read them. There is no option to turn it off. On 1M NDJSON rows (1.4 GB, 4 cores) it costs 5–22% on most queries, 59% where one thread writes few columns of a few rows.
+- Every JSON record is checked to its end, whatever a query needs of it, and so are the commas between the objects of a list and what follows the list ([issue 11](https://github.com/melihbirim/libscanio/issues/11)). Correctness comes first, and DuckDB does it too. Only a plain `count` of lines does not read them. There is no option to turn it off. On 1M NDJSON rows (1.4 GB, 4 cores) it costs 5–22% on most queries, and 59% when the command writes two columns of the matching rows.
 - `NaN`, `Infinity` and `-Infinity` are accepted, although they are not JSON: Python writes them by default, and refusing them would refuse many real files.
 
 ## Known differences from the Zig version
