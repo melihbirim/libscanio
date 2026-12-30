@@ -617,7 +617,10 @@ pub(crate) fn check(
             read => Ok(read?.0),
         }
     };
-    table.read_blocks(threads, BLOCK, (), read, |_, checked| visit(checked))?;
+    // Rows that are kept take several times the memory of the block they are from.
+    let keeps_rows = options.valid_as_csv || options.keep_errors == usize::MAX;
+    let block = if keeps_rows { BLOCK / 8 } else { BLOCK };
+    table.read_blocks(threads, block, (), read, |_, checked| visit(checked))?;
     Ok(true)
 }
 
