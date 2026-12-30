@@ -8,7 +8,7 @@ gives the median. A query whose answers differ between engines gets no numbers.
 
     python3 bench/compare.py trips.csv [--rounds 5] [--engines libscanio,pandas]
 
-pandas may use 90% of the machine's memory; "out of memory" means it needed more.
+pandas may use 90% of the free memory; "out of memory" means it needed more.
 
 The file is NYC taxi data with a header line: csvql's bench/bench_taxi.sh gets it.
 With --parquet, the other engines read a Parquet copy of the file (made first if
@@ -365,19 +365,36 @@ def peak_mb():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
 
 
-def limit_memory():
-    """pandas loads whole files. Let it fail before it takes the machine down."""
+def free_memory():
+    """In bytes, or 0 where there is no /proc."""
     try:
-        import resource
-        limit = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 9 // 10
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    except (ImportError, OSError, ValueError):
-        pass  # not every system has this limit
+        with open("/proc/meminfo") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable")) * 1024
+    except OSError:
+        return 0
+
+
+def run_child(engine, query, path):
+    """Exit code, output and errors. pandas loads whole files: it is stopped
+    before it takes the machine down."""
+    p = subprocess.Popen([sys.executable, __file__, "--child", engine, query, path],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stopped, limit = False, free_memory() * 9 // 10
+    while engine == "pandas" and limit and p.poll() is None:
+        try:
+            with open(f"/proc/{p.pid}/statm") as f:  # memory in use, not what is only reserved
+                stopped = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") > limit
+        except (OSError, IndexError):
+            break  # it has just ended
+        if stopped:
+            p.kill()
+            break
+        time.sleep(0.02)
+    out, err = p.communicate()
+    return p.returncode, out, "out of memory" if stopped else err
 
 
 def child(engine, query, path):
-    if engine == "pandas":
-        limit_memory()
     run = globals()[engine](path)[query]
     start = time.perf_counter()
     result = run()
@@ -460,11 +477,11 @@ def main():
                 if str(answers.get(e)).startswith("failed"):
                     continue
                 path = copies.get(e) or (a.parquet if a.parquet and e != "libscanio" else a.path)
-                out = subprocess.run([sys.executable, __file__, "--child", e, query, path], capture_output=True, text=True)
-                if out.returncode:
-                    answers[e] = "failed: " + (out.stderr.strip().splitlines() or [f"signal {-out.returncode}"])[-1]
+                code, out, err = run_child(e, query, path)
+                if code:
+                    answers[e] = "failed: " + (err.strip().splitlines() or [f"signal {-code}"])[-1]
                     continue
-                seconds, peak, answers[e] = json.loads(out.stdout)
+                seconds, peak, answers[e] = json.loads(out)
                 if round_:
                     runs[e].append((seconds, peak))
         good = {e: v for e, v in answers.items() if not str(v).startswith("failed")}
