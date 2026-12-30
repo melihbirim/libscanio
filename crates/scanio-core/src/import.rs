@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::csv::write_field;
 use crate::error::Result;
 use crate::json_value::write_json_strings;
-use crate::validate::Validator;
+use crate::validate::{CheckOptions, Validator};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportStats {
@@ -65,21 +65,22 @@ pub fn validate_to_files(source: &Path, schema: &[u8], accepted: &Path, rejected
     let mut bad = NewFile::create(rejected)?;
     v.check_header_utf8()?;
     write_csv_row(&mut good.pending, v.header().iter().map(Vec::as_slice));
+    let header = v.header().to_vec();
     let mut errors_total = 0;
-    while v.advance_utf8()? {
-        if v.errors().is_empty() {
-            write_csv_row(&mut good.pending, v.row().iter());
-            good.flush_if_full()?;
-        } else {
-            errors_total += v.errors().len() as u64;
+    v.check_all(CheckOptions { keep_errors: usize::MAX, valid_as_csv: true, utf8: true, stop_at_invalid: false }, |run| {
+        errors_total += run.errors_total;
+        good.pending.extend_from_slice(&run.valid);
+        good.flush_if_full()?;
+        for row in &run.invalid {
             bad.pending.extend(b"{\"values\":");
-            write_json_strings(&mut bad.pending, v.row().iter());
+            write_json_strings(&mut bad.pending, row.row.iter());
             bad.pending.extend(b",\"errors\":");
-            v.write_errors(&mut bad.pending);
+            row.write_errors(&mut bad.pending, &header);
             bad.pending.extend(b"}\n");
             bad.flush_if_full()?;
         }
-    }
+        Ok(true)
+    })?;
     good.flush()?;
     bad.flush()?;
     good.keep = true;
@@ -92,7 +93,7 @@ pub fn validate_to_files(source: &Path, schema: &[u8], accepted: &Path, rejected
     })
 }
 
-fn write_csv_row<'a>(out: &mut Vec<u8>, fields: impl ExactSizeIterator<Item = &'a [u8]>) {
+pub(crate) fn write_csv_row<'a>(out: &mut Vec<u8>, fields: impl ExactSizeIterator<Item = &'a [u8]>) {
     let only = fields.len() == 1;
     for (i, field) in fields.enumerate() {
         if i > 0 {

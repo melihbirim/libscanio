@@ -99,6 +99,10 @@ pub struct OwnedRow {
 }
 
 impl OwnedRow {
+    pub(crate) fn bytes(&self) -> usize {
+        self.data.len() + size_of_val(&self.ends[..])
+    }
+
     pub fn len(&self) -> usize {
         self.ends.len()
     }
