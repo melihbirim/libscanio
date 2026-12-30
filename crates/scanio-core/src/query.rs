@@ -347,6 +347,24 @@ impl Query {
         if self.columns.is_some() { self.row().get(column) } else { self.source.row().get(column) }
     }
 
+    /// The current row with all columns, whatever [`Query::columns`] says.
+    #[inline]
+    pub(crate) fn whole_row(&self) -> Row<'_> {
+        self.source.row()
+    }
+
+    /// See [`crate::json::JsonFields::is_usual`].
+    pub(crate) fn is_usual(&self) -> bool {
+        matches!(&self.source, Source::Ndjson(s) if s.is_usual())
+    }
+
+    pub(crate) fn json_header(&self) -> Option<&JsonHeader> {
+        match &self.source {
+            Source::Csv(_) => None,
+            Source::Ndjson(s) => Some(s.json_header()),
+        }
+    }
+
     pub(crate) fn into_json_header(self) -> Option<JsonHeader> {
         match self.source {
             Source::Csv(_) => None,

@@ -1,35 +1,25 @@
 //! What is in each column, and how often each value of one column occurs.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
-use crate::aggregate::Groups;
+use crate::counts::{Counts, Frequencies};
 use crate::error::Result;
 use crate::json::JsonHeader;
-use crate::memory::{append, collect};
-use crate::ndjson::{NdjsonOptions, NdjsonScanner};
+use crate::late::LateColumns;
+use crate::memory::{append, push};
 use crate::number::parse_numeric;
 use crate::query::Query;
+use crate::row::Row;
 use crate::validate::{is_boolean, is_datetime, is_integer};
 
-/// Every value of `column` and in how many rows it is, most frequent first, then
-/// in the order they first appear. A missing field counts as an empty one.
-pub fn frequencies(q: &mut Query, column: usize) -> Result<Vec<(Vec<u8>, usize)>> {
-    let mut groups = Groups::default();
+/// Every value of `column` and in how many rows it is. A missing field counts as
+/// an empty one.
+pub fn frequencies(q: &mut Query, column: usize) -> Result<Frequencies> {
+    let mut counts = Counts::default();
     while q.advance()? {
-        groups.tally(q.field(column).unwrap_or_default(), 1)?;
+        counts.add(q.field(column).unwrap_or_default(), 1)?;
     }
-    most_frequent(groups)
-}
-
-pub(crate) fn most_frequent(groups: Groups) -> Result<Vec<(Vec<u8>, usize)>> {
-    let mut entries = groups.into_entries();
-    let mut order = collect(0..entries.len())?;
-    order.sort_unstable_by(|&a, &b| entries[b].1.count.cmp(&entries[a].1.count).then(a.cmp(&b)));
-    collect(order.into_iter().map(|i| {
-        let (value, a) = std::mem::take(&mut entries[i]);
-        (value, a.count)
-    }))
+    counts.sorted()
 }
 
 /// The values of a column. Which type it has depends on every value that is not
@@ -111,8 +101,12 @@ impl ColumnStats {
         Ok(number)
     }
 
-    pub(crate) fn add_to_sum(&mut self, number: f64) {
-        self.sum += number;
+    /// Takes in `n` texts of no other type.
+    pub(crate) fn add_text(&mut self, n: usize) {
+        if n > 0 {
+            let (count, empty) = (self.count + n, self.empty);
+            *self = ColumnStats { count, empty, integer: false, number: false, boolean: false, datetime: false, sum: 0.0, range: None };
+        }
     }
 
     /// Takes in what comes after it in the file, without the sum.
@@ -189,36 +183,102 @@ fn compare(a: &[u8], value: f64, b: &[u8], numbers: bool) -> Ordering {
     }
 }
 
-/// Statistics of the first `n` columns.
-pub fn stats(q: &mut Query, n: usize) -> Result<Vec<ColumnStats>> {
-    let mut columns = vec![ColumnStats::default(); n];
-    while q.advance()? {
-        for (i, column) in columns.iter_mut().enumerate() {
-            if let Some(number) = column.add(q.field(i).unwrap_or_default())? {
-                column.add_to_sum(number);
-            }
-        }
-    }
-    Ok(columns)
+/// The statistics of a column on the way to being complete.
+#[derive(Default)]
+pub(crate) struct Values {
+    pub(crate) stats: ColumnStats,
+    /// Numbers that are not in the sum yet.
+    numbers: Vec<f64>,
 }
 
-/// More columns than this are not looked for: then the keys are more likely data
-/// than names.
-const MAX_SAMPLED: usize = 1000;
-
-/// The columns that records in `start`, the first part of a JSON input, have and
-/// the first record does not. The last record of `start` may be cut off.
-pub fn sample_columns(start: &[u8]) -> Vec<Vec<u8>> {
-    let mut found = Vec::new();
-    let Ok(mut records) = NdjsonScanner::from_bytes(start, NdjsonOptions::default()) else { return found };
-    let mut known: HashSet<Vec<u8>> = records.header().iter().cloned().collect();
-    while let Ok(true) = records.advance() {
-        let Ok(header) = JsonHeader::from_object(records.line()) else { break };
-        for name in header.names {
-            if found.len() < MAX_SAMPLED && !name.is_empty() && known.insert(name.clone()) {
-                found.push(name);
+impl Values {
+    /// Sums are made in file order. So a block that is not the first one keeps its
+    /// numbers.
+    #[inline]
+    pub(crate) fn add(&mut self, value: &[u8], keep_numbers: bool) -> Result<()> {
+        match self.stats.add(value)? {
+            Some(number) if keep_numbers => push(&mut self.numbers, number),
+            Some(number) => {
+                self.stats.sum += number;
+                Ok(())
             }
+            None => Ok(()),
         }
     }
-    found
+
+    pub(crate) fn merge(&mut self, next: Values) -> Result<()> {
+        self.stats.merge(&next.stats)?;
+        if self.stats.is_number() {
+            next.numbers.into_iter().for_each(|v| self.stats.sum += v);
+        }
+        Ok(())
+    }
+}
+
+/// The statistics of every column on the way to being complete.
+pub(crate) struct Table {
+    rows: usize,
+    columns: Vec<Values>,
+    /// For JSON.
+    late: Option<LateColumns>,
+    keep_numbers: bool,
+}
+
+impl Table {
+    pub(crate) fn new(n_columns: usize, header: Option<&JsonHeader>) -> Result<Table> {
+        let late = header.map(|h| LateColumns::new(h, false)).transpose()?;
+        Ok(Table { rows: 0, columns: (0..n_columns).map(|_| Values::default()).collect(), late, keep_numbers: false })
+    }
+
+    /// For rows that come after those of this table.
+    pub(crate) fn next(&self, header: Option<&JsonHeader>) -> Result<Table> {
+        let late = header.map(|h| LateColumns::new(h, true)).transpose()?;
+        // A column that has text already needs no numbers.
+        let columns = self.columns.iter().map(|c| Values { stats: c.stats.kinds(), numbers: Vec::new() }).collect();
+        Ok(Table { rows: 0, columns, late, keep_numbers: true })
+    }
+
+    /// `usual`: a JSON record with the keys of the first one and no others.
+    #[inline]
+    pub(crate) fn add(&mut self, row: Row<'_>, usual: bool) -> Result<()> {
+        self.rows += 1;
+        for (i, column) in self.columns.iter_mut().enumerate() {
+            column.add(row.get(i).unwrap_or_default(), self.keep_numbers)?;
+        }
+        match &mut self.late {
+            Some(late) => late.add(row.parts().0, usual),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn merge(&mut self, next: Table) -> Result<()> {
+        self.rows += next.rows;
+        for (column, next) in self.columns.iter_mut().zip(next.columns) {
+            column.merge(next)?;
+        }
+        match (&mut self.late, next.late) {
+            (Some(late), Some(next)) => late.merge(next),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn finish(self, names: &[Vec<u8>]) -> Vec<(Vec<u8>, ColumnStats)> {
+        let known = names.iter().cloned().zip(self.columns.into_iter().map(|c| c.stats));
+        let mut all: Vec<_> = known.chain(self.late.into_iter().flat_map(LateColumns::into_columns)).collect();
+        for (_, c) in &mut all {
+            c.empty = self.rows - c.count;
+        }
+        all
+    }
+}
+
+/// Every column with its name: those of the header, and then the JSON columns
+/// that only later records have. Of those, only the rows that match the
+/// predicates are looked at.
+pub fn stats(q: &mut Query) -> Result<Vec<(Vec<u8>, ColumnStats)>> {
+    let mut table = Table::new(q.header().len(), q.json_header())?;
+    while q.advance()? {
+        table.add(q.whole_row(), q.is_usual())?;
+    }
+    Ok(table.finish(q.header()))
 }

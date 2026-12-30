@@ -6,10 +6,12 @@
 
 mod aggregate;
 mod batch;
+mod counts;
 pub mod csv;
 mod error;
 mod import;
 mod json;
+mod late;
 mod json_value;
 mod limits;
 pub mod memory;
@@ -38,7 +40,9 @@ pub use query::{matches, Format, Op, Predicate, Query, QueryOptions};
 pub use reader::DEFAULT_CHUNK_SIZE;
 pub use row::{OwnedRow, Row};
 pub use scanner::{Scanner, ScannerOptions};
-pub use stats::{frequencies, sample_columns, stats, ColumnStats};
+pub use counts::Frequencies;
+pub use late::MAX_KEYS;
+pub use stats::{frequencies, stats, ColumnStats};
 pub use validate::{CheckOptions, Checked, ErrorKind, InvalidRow, Report, ReportedError, RowError, Validator};
 pub use where_clause::{describe_error, last_column, parse_where, ColumnNames};
 
