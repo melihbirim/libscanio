@@ -150,12 +150,14 @@ empty and a value without a column is left out: a new key, or plain text where
 the first record has an object. An object where the first record has a plain
 value or `null` is kept as its JSON text.
 
-A column that you name in a query works even if the first record does not have
-it. If no record has it, the scan ends with an `UnknownColumn` error that names
+A column that you name in a query or a validation schema works even if the first
+record does not have it. If no record has it, the scan ends with an `UnknownColumn` error that names
 it, so a typo such as `usr.name` is not an empty result. That takes reading the
 whole file: rows that are streamed come before the error, and a `limit` that
-stops the scan early skips the check. In CSV an unknown name fails at once. A
-validation schema can only use columns of the first record.
+stops the scan early skips the check, as does `validate()` in its fast mode when
+it stops at an invalid record. In CSV an unknown name fails at once. Validated
+rows, and the accepted file of `validate_to_files()`, have these columns after
+those of the first record.
 
 Blank lines in NDJSON are skipped. A line that is not a JSON object is an
 `InvalidJson` error, never a missing row. Only a plain `count()` does not notice:

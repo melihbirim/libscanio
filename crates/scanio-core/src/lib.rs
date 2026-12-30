@@ -26,7 +26,7 @@ mod where_clause;
 pub use aggregate::{aggregate, group_by, Aggregate, Groups};
 pub use batch::{read_rows, read_validated_rows, BatchOptions};
 pub use error::{Error, Result};
-pub use import::{validate_to_files, ImportStats};
+pub use import::{validate_to_files, write_to_files, ImportStats};
 pub use json_value::{write_integer, write_json_string, write_json_strings, Json};
 pub use limits::InputLimits;
 pub use ndjson::{NdjsonOptions, NdjsonScanner};

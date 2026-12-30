@@ -153,7 +153,11 @@ void scanio_close(scanio_t *scanner);
  * type is one of any/integer/float/boolean/datetime/string. Every key
  * must name a real column and every rule name must be spelled right —
  * both are errors, because a rule that silently does not run is worse
- * than a call that fails. */
+ * than a call that fails.
+ *
+ * In JSON a rule can name a column that the first record lacks. Rows have
+ * these columns last. If no record has one, that is only known at the end
+ * of the file, so the error comes from the call that reaches it. */
 
 typedef struct scanio_validation scanio_validation_t;
 

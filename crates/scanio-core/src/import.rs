@@ -60,7 +60,11 @@ impl Drop for NewFile<'_> {
 /// NDJSON with the reasons. Neither file may exist yet, and neither is left
 /// behind if anything fails.
 pub fn validate_to_files(source: &Path, schema: &[u8], accepted: &Path, rejected: &Path) -> Result<ImportStats> {
-    let mut v = Validator::open(source, schema)?;
+    write_to_files(&mut Validator::open(source, schema)?, accepted, rejected)
+}
+
+/// [`validate_to_files`] for a source that is open and not yet read.
+pub fn write_to_files(v: &mut Validator, accepted: &Path, rejected: &Path) -> Result<ImportStats> {
     let mut good = NewFile::create(accepted)?;
     let mut bad = NewFile::create(rejected)?;
     v.check_header_utf8()?;

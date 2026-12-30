@@ -241,7 +241,8 @@ fn validate(args: &Args, schema_path: &[u8]) -> Result<u8, Failure> {
         let code = if matches!(e, Error::BadSchema | Error::UnknownColumn) { 2 } else { 1 };
         fail_path(code, "cannot validate", args.path, e)
     })?;
-    let failed = |e: Error| fail(1, format!("validate failed: {e}"));
+    let extra = v.extra_columns().to_vec();
+    let failed = |e: Error| fail_scan("validate", e, &extra);
     let mut out = Output::new();
 
     if args.validate_output == ValidateOutput::Report {

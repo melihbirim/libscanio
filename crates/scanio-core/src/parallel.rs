@@ -586,8 +586,8 @@ pub(crate) fn check(
     threads: usize,
     mut visit: impl FnMut(Checked) -> Result<bool>,
 ) -> Result<bool> {
-    let no_options = QueryOptions::default();
-    let table = Table::open(path, &no_options)?;
+    let all = QueryOptions { extra_columns: checker.extra_columns().to_vec(), ..Default::default() };
+    let table = Table::open(path, &all)?;
     if thread_count(threads, table.bytes()) == 1 {
         return Ok(false);
     }

@@ -436,6 +436,32 @@ async function main() {
     await checkRaises('validateIter: same, before any row is yielded',
       async () => { for await (const _ of libscanio.validateIter(valPath, { nope: {} })) break; });
 
+    // In JSON, rules can name a column that the first record lacks.
+    const latePath = path.join(os.tmpdir(), `libscanio-late-${process.pid}.ndjson`);
+    fs.writeFileSync(latePath, '{"id":1}\n{"id":2,"user":{"mail":"a@b"}}\n{"id":3,"user":{"mail":"far too long"}}\n');
+    try {
+      const late = await libscanio.validate(latePath, { 'user.mail': { max_len: 5 } });
+      check('late rule: report', [late.ok, late.errors.map((e) => [e.row, e.columnName ?? e.column_name, e.value])], [false, [[3, 'user.mail', 'far too long']]]);
+      const rows = [];
+      for await (const v of libscanio.validateIter(latePath, { 'user.mail': { max_len: 5 } })) rows.push([v.row['user.mail'], v.errors.length]);
+      check('late rule: rows have the column', rows, [['', 0], ['a@b', 0], ['far too long', 1]]);
+      const typo = { 'user.mial': { max_len: 5 } };
+      const out = ['good', 'bad'].map((x) => `${latePath}.${x}`);
+      for (const [name, call] of [
+        ['validate', () => libscanio.validate(latePath, typo)],
+        ['validateIter', async () => { for await (const _ of libscanio.validateIter(latePath, typo)); }],
+        ['validateBatches', async () => { for await (const _ of libscanio.validateBatches(latePath, typo)); }],
+        ['validateToFiles', () => libscanio.validateToFiles(latePath, typo, ...out)],
+      ]) {
+        let message = 'no error';
+        try { await call(); } catch (e) { message = e.message; }
+        check(`late rule: a typo in ${name} is named`, message.endsWith("UnknownColumn: 'user.mial'") || message, true);
+      }
+      check('late rule: a typo leaves no files', out.map((f) => fs.existsSync(f)), [false, false]);
+    } finally {
+      fs.unlinkSync(latePath);
+    }
+
     const inferred = await libscanio.inferSchema(valPath);
     check('inferSchema: names every column', Object.keys(inferred).sort(),
       ['amount', 'id', 'name', 'status']);
