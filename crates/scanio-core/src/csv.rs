@@ -26,8 +26,8 @@ impl Fields {
         Row::new(line, &self.unescaped, &self.spans)
     }
 
-    /// Splits `line`. With `stop`, fields after that column are not looked at,
-    /// unless a field limit means they have to be counted.
+    /// Splits `line`. With `stop`, fields after that column are left out. They
+    /// are still an error if they are broken or if there are too many of them.
     #[inline]
     pub(crate) fn split(&mut self, line: &[u8], delimiter: u8, limits: &InputLimits, stop: Option<usize>) -> Result<()> {
         self.spans.clear();
@@ -44,7 +44,7 @@ impl Fields {
                 self.spans.push(span);
                 if count == wanted && limits.max_fields.is_none() {
                     self.rest = next;
-                    return Ok(());
+                    return self.check_rest(line, delimiter);
                 }
             }
             match next {
@@ -67,11 +67,22 @@ impl Fields {
 
     /// Fails if [`Fields::split_rest`] would, which takes a quote.
     #[inline]
-    pub(crate) fn check_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
+    fn check_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
         match self.rest {
-            Some(pos) if memchr(b'"', &line[pos..]).is_some() => self.split_rest(line, delimiter),
+            Some(pos) if memchr(b'"', &line[pos..]).is_some() => self.check_fields(line, pos, delimiter),
             _ => Ok(()),
         }
+    }
+
+    #[inline(never)]
+    fn check_fields(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<()> {
+        let unescaped = self.unescaped.len();
+        let mut next = Some(pos);
+        while let Some(pos) = next {
+            next = self.field(line, pos, delimiter)?.1;
+        }
+        self.unescaped.truncate(unescaped);
+        Ok(())
     }
 
     /// The field that starts at `pos`, and where the next one starts.
@@ -196,8 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn stopping_early_ignores_the_rest_of_the_line() {
-        assert_eq!(split_with("a,b,\"c", b',', Some(1), InputLimits::UNLIMITED).unwrap(), ["a", "b"]);
+    fn stopping_early_still_checks_the_rest_of_the_line() {
+        assert_eq!(split_with("a,b,\"c\"", b',', Some(1), InputLimits::UNLIMITED).unwrap(), ["a", "b"]);
+        assert_eq!(split_with("a,b,\"c", b',', Some(1), InputLimits::UNLIMITED), Err(Error::UnterminatedQuote));
     }
 
     #[test]

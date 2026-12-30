@@ -165,8 +165,11 @@ fn projection_and_limit() {
 #[test]
 fn stopping_after_a_column() {
     let stop = |stop| QueryOptions { stop_after_column: Some(stop), ..Default::default() };
-    // The bad quote after the last wanted column is never looked at.
-    assert_eq!(rows("a,b,c\n1,2,\"3\n4\n", Csv, stop(1)), ["1|2", "4"]);
+    assert_eq!(rows("a,b,c\n1,2,\"3\"\"\",4\n\"5\"\"\",6,\"7\"\"\"\n8\n", Csv, stop(1)), ["1|2", "5\"|6", "8"]);
+    // A bad quote is an error wherever it is.
+    for text in ["a,b,c\n1,2,\"3\n4\n", "a,b,c\n1,2,\"3\",\"4\n"] {
+        assert_eq!(query(text, Csv, stop(1)).advance(), Err(Error::UnterminatedQuote), "{text}");
+    }
     assert_eq!(rows("a,b\n1,2\n", Csv, stop(9)), ["1|2"]);
     assert_eq!(rows("{\"a\":1,\"b\":2,\"c\":3}\n", Ndjson, stop(1)), ["1|2"]);
     assert_eq!(rows("{\"a\":1,\"b\":2}\n", Ndjson, stop(9)), ["1|2"]);
