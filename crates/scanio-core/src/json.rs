@@ -70,6 +70,8 @@ pub(crate) struct JsonHeader {
     /// How many of `names` come from the first record. The rest was asked for by
     /// name and is searched for in every record.
     pub(crate) first: usize,
+    /// There is no first record: the input is `[]`.
+    pub(crate) no_records: bool,
     root: Node,
     steps: Vec<Step>,
     /// How many leading columns have keys that JSON writes without escapes.
@@ -79,6 +81,10 @@ pub(crate) struct JsonHeader {
 impl JsonHeader {
     pub(crate) fn from_object(line: &[u8]) -> Result<JsonHeader> {
         Self::parse(line).map_err(invalid)
+    }
+
+    pub(crate) fn without_records() -> Result<JsonHeader> {
+        Ok(JsonHeader { no_records: true, ..Self::from_object(b"{}")? })
     }
 
     pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
@@ -94,7 +100,7 @@ impl JsonHeader {
         let (root, _) = b.object(line, object_start(line)?, 1, &mut Vec::new())?;
         let escaped = |k: &Vec<u8>| memchr2(b'"', b'\\', k).is_some();
         let plain = b.steps.iter().position(|s| escaped(&s.key) || s.opens.iter().any(escaped));
-        Ok(JsonHeader { first: b.names.len(), names: b.names, root, plain: plain.unwrap_or(b.steps.len()), steps: b.steps })
+        Ok(JsonHeader { no_records: false, first: b.names.len(), names: b.names, root, plain: plain.unwrap_or(b.steps.len()), steps: b.steps })
     }
 }
 

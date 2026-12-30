@@ -73,7 +73,8 @@ pub fn describe_error(e: Error, extra: &[Vec<u8>]) -> String {
 }
 
 /// Conditions joined with ` AND `. Values are taken literally: there is no
-/// quoting.
+/// quoting. What looks like other SQL (`==`, `<>`, `"x"`, `OR`) is an error,
+/// because taken literally it would match nothing or too much.
 pub fn parse_where(columns: &mut ColumnNames, text: &[u8]) -> Result<Vec<Predicate>> {
     const AND: &[u8] = b" AND ";
     let mut predicates = Vec::new();
@@ -93,12 +94,12 @@ pub fn parse_where(columns: &mut ColumnNames, text: &[u8]) -> Result<Vec<Predica
 }
 
 fn parse_condition(columns: &mut ColumnNames, part: &[u8]) -> Result<Predicate> {
-    if let Some(at) = memmem::find(part, b" IN ") {
-        if let [b'(', list @ .., b')'] = trim(&part[at + 4..], b" \t") {
-            let column = columns.resolve(trim(&part[..at], b" \t"))?;
+    if let Some((name, list)) = split_in(part) {
+        if let [b'(', list @ .., b')'] = list {
+            let column = columns.resolve(name)?;
             let values: Vec<&[u8]> =
                 list.split(|&c| c == b',').map(|v| trim(v, b" \t")).filter(|v| !v.is_empty()).collect();
-            if values.is_empty() {
+            if values.is_empty() || is_quoted(trim(list, b" \t")) || values.iter().any(|v| is_quoted(v)) {
                 return Err(Error::InvalidWhere);
             }
             return Ok(Predicate::is_in(column, values));
@@ -106,8 +107,46 @@ fn parse_condition(columns: &mut ColumnNames, part: &[u8]) -> Result<Predicate> 
     }
     let found = OPERATORS.iter().filter_map(|(text, op)| memmem::find(part, text).map(|at| (at, text.len(), *op)));
     let (at, len, op) = found.min_by_key(|f| f.0).ok_or(Error::InvalidWhere)?;
+    let rest = &part[at + len..];
+    let value = trim(rest, b" \t");
+    if matches!(rest, [b'=' | b'<' | b'>', ..]) || is_quoted(value) || has_second_condition(value) {
+        return Err(Error::InvalidWhere);
+    }
     let column = columns.resolve(trim(&part[..at], b" \t"))?;
-    Ok(Predicate::new(column, op, trim(&part[at + len..], b" \t")))
+    Ok(Predicate::new(column, op, value))
+}
+
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// `name IN (...)`: the name and what follows `IN`.
+fn split_in(part: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = memmem::find_iter(part, b"IN")
+        .find(|&i| i > 0 && is_blank(part[i - 1]) && trim(&part[i + 2..], b" \t").first() == Some(&b'('))?;
+    let name = trim(&part[..at], b" \t");
+    let has_operator = name.iter().any(|c| matches!(c, b'=' | b'<' | b'>'));
+    (!has_operator).then(|| (name, trim(&part[at + 2..], b" \t")))
+}
+
+fn is_quoted(value: &[u8]) -> bool {
+    matches!(value, [b'"', .., b'"'] | [b'\'', .., b'\''])
+}
+
+/// Whether `value` goes on with `or` or `and` and another condition.
+fn has_second_condition(value: &[u8]) -> bool {
+    let words = |rest: &[u8]| {
+        let text = rest.to_ascii_lowercase();
+        let is_in = memmem::find_iter(&text, b"in")
+            .any(|i| i > 0 && is_blank(text[i - 1]) && trim(&text[i + 2..], b" \t").first() == Some(&b'('));
+        is_in || text.iter().any(|c| matches!(c, b'=' | b'<' | b'>'))
+    };
+    (0..value.len()).filter(|&i| is_blank(value[i])).any(|i| {
+        [&b"or"[..], b"and"].iter().any(|word| {
+            let end = i + 1 + word.len();
+            end < value.len() && value[i + 1..end].eq_ignore_ascii_case(word) && is_blank(value[end]) && words(&value[end..])
+        })
+    })
 }
 
 /// The last column a query looks at, so that reading can stop there.
@@ -134,10 +173,23 @@ mod tests {
             ("a > =1", "0 Gt [=1]"),
             ("a IN (1, 2,,x)", "0 In [1|2|x]"),
             ("a =  IN (", "0 Eq [IN (]"),
+            ("a IN(1,2)", "0 In [1|2]"),
+            ("a = b IN (c)", "0 Eq [b IN (c)]"),
+            ("a = = 1", "0 Eq [= 1]"),
+            ("a = \"", "0 Eq [\"]"),
+            ("a = 5\"", "0 Eq [5\"]"),
+            ("a = this or that", "0 Eq [this or that]"),
+            ("a = Portland, OR", "0 Eq [Portland, OR]"),
             ("", ""),
             (" AND  AND ", ""),
         ] {
             assert_eq!(parse(text).unwrap(), want, "{text}");
+        }
+        for text in [
+            "a == 1", "a <> 1", "a => 1", "a =< 1", "a !== 1", "a = \"1\"", "a = '1'", "a = ''", "a IN ('x', 'y')", "a IN (\"p,q\")",
+            "a = 1 OR a = 2", "a = 1 or b > 2", "a = 1 and b = 2", "a > 1 Or a IN (2)", "b = 1 AND a = 1 OR a = 2", "a = 1\nAND b = 2",
+        ] {
+            assert_eq!(parse(text), Err(Error::InvalidWhere), "{text}");
         }
         for (text, want) in [("a", Error::InvalidWhere), ("c=1", Error::UnknownColumn), ("a IN ()", Error::InvalidWhere), ("a IN (1", Error::InvalidWhere)] {
             assert_eq!(parse(text), Err(want), "{text}");

@@ -475,7 +475,9 @@ pub unsafe extern "C" fn py_query_sort(q: *mut QueryHandle, column: usize, k: us
 pub unsafe extern "C" fn py_columnar(q: *mut QueryHandle, error: *mut c_char) -> *mut parallel::Columns {
     let q = &*q;
     guard_named(ptr::null_mut(), error, ERROR_BUFFER, &q.options.extra_columns, || {
-        Ok(boxed(parallel::scan_columns(&q.path, &q.options, 0)?))
+        let columns = parallel::scan_columns(&q.path, &q.options, 0)?;
+        // The caller reads the rows in batches then, which keep their length.
+        if columns.ragged { Err(Error::RaggedRows) } else { Ok(boxed(columns)) }
     })
 }
 

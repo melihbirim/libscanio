@@ -163,6 +163,19 @@ Blank lines in NDJSON are skipped. A line that is not a JSON object is an
 `InvalidJson` error, never a missing row. Only a plain `count()` does not notice:
 it counts lines without reading them.
 
+A JSON array has to end with `]`. If it does not, or has something other than
+objects in it, that is an `InvalidJson` error. `[]` has no rows and no columns.
+
+Input has to be a file: a pipe is a `NotAFile` error. CSV lines end with `\n` or
+`\r\n`. With `\r` alone, as on old Macs, it is an `UnsupportedLineEnding` error.
+
+## Filters
+
+`column OP value`, joined with ` AND `. `OP` is one of `=`, `!=`, `>`, `>=`, `<`,
+`<=`, or `IN (a, b)`. Values are written without quotes, and `city =` finds empty
+values. `==`, `<>`, quoted values and `OR` are errors. To compare with a value
+that starts with `=`, `<` or `>`, put a space before it: `a = =x`.
+
 ## The rows a filter rejects
 
 `negate=True`/`negate: true`/`--not` returns the complement of a filter:
