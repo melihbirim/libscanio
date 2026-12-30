@@ -1,0 +1,9 @@
+# connect-src: the page can fetch its own files and nothing else, so it has no
+# way to send the user's data anywhere.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/scanio.wasm
+  Cache-Control: public, max-age=300

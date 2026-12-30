@@ -1,6 +1,6 @@
 //! Rows as CSV, NDJSON or a table, to standard output.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 
 use scanio_core::csv::write_field;
 use scanio_core::memory::{reserve_csv, reserve_json};
@@ -242,9 +242,17 @@ impl Output {
 }
 
 /// `None` if the output is not a terminal.
+#[cfg(not(target_os = "wasi"))]
 fn screen_width() -> Option<usize> {
+    use std::io::IsTerminal;
     let stdout = io::stdout();
     stdout.is_terminal().then(|| terminal_size::terminal_size_of(stdout).map_or(80, |(w, _)| w.0.into()))
+}
+
+/// The browser playground has no terminal.
+#[cfg(target_os = "wasi")]
+fn screen_width() -> Option<usize> {
+    None
 }
 
 /// A value on one line, without anything that a terminal would act on.
