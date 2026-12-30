@@ -3,6 +3,9 @@
 Scan and filter structured data without loading it. Your family's RAM-friendly data scanner.
 Written in Rust; used from Python, Node.js, C and the command line.
 
+**[Try it in your browser](https://libscanio.pages.dev)**: the `scanio` command on your own files, without
+installing anything. Nothing is uploaded.
+
 ## Problem
 
 Filtering a big CSV/NDJSON file usually means loading it fully into
