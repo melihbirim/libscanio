@@ -13,18 +13,18 @@ whose answers differ gets no numbers.
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
-| average place | 1.0 | 3.0 | 2.0 | 4.3 | 4.7 |
-| peak memory | 25–60 MB | 279–346 MB | 464–632 MB | 183–250 MB | 120–1,675 MB |
+| average place | 1.0 | 3.0 | 2.0 | 4.6 | 4.4 |
+| peak memory | 25–60 MB | 252–349 MB | 459–643 MB | 182–245 MB | 120–1,673 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.024 s** | 0.402 s | 0.032 s | 0.821 s | 1.1 s | 1st |
-| count where rate_code_id = 6 | **0.046 s** | 0.408 s | 0.180 s | 0.889 s | 0.868 s | 1st |
-| count where trip_distance > 5 | **0.117 s** | 0.428 s | 0.207 s | 0.950 s | 0.837 s | 1st |
-| all columns where rate_code_id = 6 | **0.079 s** | 0.978 s | 0.678 s | 1.8 s | 12.4 s | 1st |
-| 2 columns where trip_distance > 5 | **0.118 s** | 0.475 s | 0.278 s | 1.0 s | 1.7 s | 1st |
-| sum(total_amount) by passenger_count | **0.135 s** | 0.468 s | 0.185 s | 0.992 s | 1.0 s | 1st |
-| top 10 rows by total_amount | **0.103 s** | 1.0 s | 0.636 s | 2.6 s | 13.0 s | 1st |
+| count of all rows | **0.022 s** | 0.300 s | 0.039 s | 0.841 s | 0.713 s | 1st |
+| count where rate_code_id = 6 | **0.048 s** | 0.283 s | 0.179 s | 0.907 s | 0.546 s | 1st |
+| count where trip_distance > 5 | **0.055 s** | 0.305 s | 0.186 s | 0.937 s | 0.500 s | 1st |
+| all columns where rate_code_id = 6 | **0.036 s** | 0.565 s | 0.405 s | 1.6 s | 8.0 s | 1st |
+| 2 columns where trip_distance > 5 | **0.073 s** | 0.341 s | 0.230 s | 1.0 s | 1.1 s | 1st |
+| sum(total_amount) by passenger_count | **0.064 s** | 0.311 s | 0.171 s | 0.955 s | 0.589 s | 1st |
+| top 10 rows by total_amount | **0.056 s** | 0.493 s | 0.371 s | 2.3 s | 8.5 s | 1st |
 
 ![1M rows: time per query and memory](compare-1m.svg)
 
@@ -32,24 +32,24 @@ whose answers differ gets no numbers.
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
-| 1st places | 6 of 7 | 0 of 7 | 1 of 7 | 0 of 7 | 0 of 5 |
-| average place | 1.1 | 3.0 | 1.9 | 4.1 | 4.8 |
-| peak memory | 25–572 MB | 388–888 MB | 498–8,199 MB | 181–797 MB | 353–2,075 MB |
+| 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 5 |
+| average place | 1.0 | 3.0 | 2.0 | 4.7 | 4.0 |
+| peak memory | 25–572 MB | 362–819 MB | 498–8,202 MB | 182–781 MB | 354–2,077 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | 0.705 s | 9.6 s | **0.601 s** | 18.5 s | 23.0 s | 2nd |
-| count where rate_code_id = 6 | **1.7 s** | 10.0 s | 3.6 s | 21.0 s | 22.7 s | 1st |
-| count where trip_distance > 5 | **2.4 s** | 10.5 s | 4.1 s | 20.7 s | 19.2 s | 1st |
-| all columns where rate_code_id = 6 | **1.6 s** | 23.7 s | 16.9 s | 52.7 s | out of memory | 1st |
-| 2 columns where trip_distance > 5 | **4.1 s** | 11.9 s | 5.8 s | 25.1 s | 40.9 s | 1st |
-| sum(total_amount) by passenger_count | **4.0 s** | 11.4 s | 4.5 s | 22.0 s | 28.7 s | 1st |
-| top 10 rows by total_amount | **2.9 s** | 23.1 s | 15.1 s | 51.4 s | out of memory | 1st |
+| count of all rows | **0.343 s** | 5.0 s | 0.486 s | 16.7 s | 12.9 s | 1st |
+| count where rate_code_id = 6 | **0.726 s** | 5.0 s | 2.5 s | 18.0 s | 10.6 s | 1st |
+| count where trip_distance > 5 | **0.817 s** | 5.1 s | 2.8 s | 18.3 s | 9.6 s | 1st |
+| all columns where rate_code_id = 6 | **0.567 s** | 9.1 s | 8.7 s | 32.7 s | out of memory | 1st |
+| 2 columns where trip_distance > 5 | **1.9 s** | 5.7 s | 4.1 s | 20.5 s | 20.3 s | 1st |
+| sum(total_amount) by passenger_count | **1.3 s** | 5.4 s | 2.7 s | 19.0 s | 11.5 s | 1st |
+| top 10 rows by total_amount | **1.2 s** | 10.4 s | 10.2 s | 42.9 s | out of memory | 1st |
 
 ![20M rows: time per query and memory](compare-20m.svg)
 
 pandas runs out of memory in the two queries that return whole rows: it loads
-the whole file, and may use 90% of this machine's 15 GB.
+the whole file, which takes more than this machine's 15 GB.
 
 libscanio's memory follows the result, not the file: `scan_array` holds every row
 it returns, which is what the two-column query shows.
@@ -62,21 +62,22 @@ The same rows with every value as text, one object per line.
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
 | average place | 1.0 | 2.0 | 3.6 | 3.4 | 5.0 |
-| peak memory | 24–60 MB | 183–231 MB | 1,375–1,464 MB | 217–299 MB | 11,905–11,907 MB |
+| peak memory | 25–59 MB | 192–226 MB | 1,382–1,470 MB | 223–307 MB | 11,904–11,907 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.120 s** | 0.505 s | 0.595 s | 1.1 s | 44.1 s | 1st |
-| count where rate_code_id = 6 | **0.432 s** | 0.893 s | 1.6 s | 1.2 s | 43.0 s | 1st |
-| count where trip_distance > 5 | **0.687 s** | 0.755 s | 1.8 s | 1.3 s | 47.3 s | 1st |
-| all columns where rate_code_id = 6 | **0.665 s** | 1.8 s | 2.5 s | 3.2 s | 45.7 s | 1st |
-| 2 columns where trip_distance > 5 | **0.429 s** | 0.835 s | 1.9 s | 1.4 s | 51.0 s | 1st |
-| sum(total_amount) by passenger_count | **0.569 s** | 1.0 s | 1.8 s | 1.2 s | 41.8 s | 1st |
-| top 10 rows by total_amount | **0.445 s** | 1.6 s | 1.9 s | 3.2 s | 46.9 s | 1st |
+| count of all rows | **0.071 s** | 0.363 s | 0.482 s | 0.874 s | 36.2 s | 1st |
+| count where rate_code_id = 6 | **0.342 s** | 0.483 s | 1.1 s | 0.840 s | 26.8 s | 1st |
+| count where trip_distance > 5 | **0.353 s** | 0.432 s | 1.1 s | 0.861 s | 27.3 s | 1st |
+| all columns where rate_code_id = 6 | **0.359 s** | 0.826 s | 1.6 s | 2.0 s | 27.2 s | 1st |
+| 2 columns where trip_distance > 5 | **0.185 s** | 0.530 s | 1.2 s | 0.961 s | 27.1 s | 1st |
+| sum(total_amount) by passenger_count | **0.364 s** | 0.475 s | 1.1 s | 0.906 s | 30.4 s | 1st |
+| top 10 rows by total_amount | **0.343 s** | 0.913 s | 1.7 s | 2.5 s | 27.0 s | 1st |
 
 ![1M rows as NDJSON: time per query and memory](compare-ndjson-1m.svg)
 
-pandas is left out of this chart: next to its bars all others look the same.
+pandas is left out of this chart: next to its bars all others look the same. It
+was measured on its own right after the others, not in turns with them.
 
 ## Converting to Parquet first
 
@@ -88,37 +89,38 @@ three engines, so that is what is shown.
 
 | | 1M rows: time / peak memory | file | 20M rows: time / peak memory | file |
 |---|---|---|---|---|
-| DuckDB | 3.0 s / 1,847 MB | 112 MB | 55.0 s / 2,534 MB | 2,226 MB |
-| Polars | 1.4 s / 759 MB | 113 MB | 30.2 s / 848 MB | 2,217 MB |
-| PyArrow | 5.3 s / 176 MB | 130 MB | 118.0 s / 544 MB | 2,570 MB |
+| DuckDB | 2.6 s / 1,826 MB | 112 MB | 45.3 s / 2,891 MB | 2,227 MB |
+| Polars | 1.1 s / 751 MB | 113 MB | 24.1 s / 894 MB | 2,217 MB |
+| PyArrow | 4.0 s / 177 MB | 130 MB | 86.6 s / 546 MB | 2,570 MB |
 
 **For one question, reading the CSV is faster than any conversion. For the same
-question again and again, Parquet is.** The last column says after how many runs
-converting and then querying has taken less time than libscanio on the CSV.
+question again and again, Parquet mostly is.** The last column says after how many runs
+converting and then querying has taken less time than libscanio on the CSV. A
+high number, or "never", means that both take about as long.
 
 ### 1M rows
 
 | query | libscanio, CSV | DuckDB, Parquet | Polars, Parquet | PyArrow, Parquet | converting pays off after |
 |---|---|---|---|---|---|
-| count of all rows | 0.035 s | 0.007 s | 0.006 s | 0.062 s | 48 (Polars) |
-| count where rate_code_id = 6 | 0.076 s | 0.008 s | 0.009 s | 0.080 s | 21 (Polars) |
-| count where trip_distance > 5 | 0.118 s | 0.011 s | 0.014 s | 0.131 s | 14 (Polars) |
-| all columns where rate_code_id = 6 | 0.078 s | 0.109 s | 0.073 s | 0.129 s | 277 (Polars) |
-| 2 columns where trip_distance > 5 | 0.182 s | 0.079 s | 0.086 s | 0.207 s | 15 (Polars) |
-| sum(total_amount) by passenger_count | 0.162 s | 0.015 s | 0.021 s | 0.133 s | 10 (Polars) |
-| top 10 rows by total_amount | 0.110 s | 0.097 s | 0.147 s | 1.0 s | 233 (DuckDB) |
+| count of all rows | 0.023 s | 0.005 s | 0.005 s | 0.045 s | 61 (Polars) |
+| count where rate_code_id = 6 | 0.033 s | 0.007 s | 0.007 s | 0.063 s | 42 (Polars) |
+| count where trip_distance > 5 | 0.044 s | 0.009 s | 0.010 s | 0.096 s | 32 (Polars) |
+| all columns where rate_code_id = 6 | 0.046 s | 0.092 s | 0.050 s | 0.099 s | never |
+| 2 columns where trip_distance > 5 | 0.072 s | 0.057 s | 0.066 s | 0.157 s | 171 (DuckDB) |
+| sum(total_amount) by passenger_count | 0.069 s | 0.010 s | 0.015 s | 0.103 s | 21 (Polars) |
+| top 10 rows by total_amount | 0.091 s | 0.103 s | 0.119 s | 0.776 s | never |
 
 ### 20M rows
 
 | query | libscanio, CSV | libscanio in turns with the others | DuckDB, Parquet | Polars, Parquet | PyArrow, Parquet | converting pays off after |
 |---|---|---|---|---|---|---|
-| count of all rows | 0.601 s | 1.0 s | 0.027 s | 0.020 s | 1.5 s | 53 (Polars) |
-| count where rate_code_id = 6 | 1.1 s | 1.4 s | 0.044 s | 0.026 s | 1.5 s | 28 (Polars) |
-| count where trip_distance > 5 | 1.8 s | 2.1 s | 0.063 s | 0.093 s | 2.3 s | 18 (Polars) |
-| all columns where rate_code_id = 6 | 1.5 s | 1.8 s | 1.5 s | 1.1 s | 2.4 s | 80 (Polars) |
-| 2 columns where trip_distance > 5 | 2.5 s | 2.9 s | 1.2 s | 1.4 s | 4.3 s | 28 (Polars) |
-| sum(total_amount) by passenger_count | 2.0 s | 3.0 s | 0.136 s | 0.191 s | 2.8 s | 17 (Polars) |
-| top 10 rows by total_amount | 1.7 s | 6.8 s | 0.206 s | 2.5 s | 20.8 s | 36 (DuckDB) |
+| count of all rows | 0.425 s | 0.424 s | 0.026 s | 0.013 s | 0.991 s | 59 (Polars) |
+| count where rate_code_id = 6 | 0.743 s | 0.760 s | 0.040 s | 0.023 s | 1.1 s | 34 (Polars) |
+| count where trip_distance > 5 | 1.2 s | 1.1 s | 0.048 s | 0.076 s | 1.8 s | 23 (Polars) |
+| all columns where rate_code_id = 6 | 0.894 s | 0.763 s | 1.1 s | 0.794 s | 1.7 s | 242 (Polars) |
+| 2 columns where trip_distance > 5 | 1.7 s | 1.7 s | 0.764 s | 0.970 s | 2.9 s | 35 (Polars) |
+| sum(total_amount) by passenger_count | 1.5 s | 1.5 s | 0.084 s | 0.108 s | 1.9 s | 17 (Polars) |
+| top 10 rows by total_amount | 1.3 s | 4.3 s | 0.141 s | 1.9 s | 13.8 s | 38 (DuckDB) |
 
 libscanio has two columns because the CSV and the three Parquet files together
 are larger than this machine's memory. Run in turns with the others, it may have

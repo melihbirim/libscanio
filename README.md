@@ -32,13 +32,13 @@ Against other engines, on real NYC taxi data (1M rows, 425 MB, 51 columns; a
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
-| peak memory | 25–60 MB | 279–346 MB | 464–632 MB | 183–250 MB | 120–1,675 MB |
+| peak memory | 25–60 MB | 252–349 MB | 459–643 MB | 182–245 MB | 120–1,673 MB |
 
 ![Time per query and memory for libscanio, DuckDB, Polars, PyArrow and pandas](https://raw.githubusercontent.com/melihbirim/libscanio/main/docs/compare-1m.svg)
 
-The count of all rows is close to a tie with Polars here, and Polars is faster on
-it with 20M rows (8.5 GB); libscanio is first on the other six. DuckDB and Polars
-are much faster on most queries once the file is converted to Parquet, which
+libscanio is also first on all seven with 20M rows (8.5 GB) and with NDJSON. On
+CSV the count of all rows is the closest: 0.34 s for 20M rows, Polars 0.49 s.
+DuckDB and Polars are much faster on most queries once the file is converted to Parquet, which
 libscanio does not read: convert if you query the same file many times.
 The queries, the method and every number: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
