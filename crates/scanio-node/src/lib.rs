@@ -125,7 +125,9 @@ fn write_aggregate(out: &mut Vec<u8>, a: &Aggregate) {
     for (label, value) in [("sum", Some(a.sum)), ("min", a.min), ("max", a.max), ("avg", a.avg())] {
         out.extend(format!(",\"{label}\":").bytes());
         match value {
-            Some(v) => write_float(out, v),
+            Some(v) if v.is_finite() => write_float(out, v),
+            // A sum too large for a number. JSON has no infinity, but this becomes one.
+            Some(v) => out.extend(if v > 0.0 { &b"1e999"[..] } else { b"-1e999" }),
             None => out.extend(b"null"),
         }
     }

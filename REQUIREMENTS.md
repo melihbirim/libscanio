@@ -70,6 +70,7 @@ Correctness first, then speed.
 - `.JSON`, `.NDJSON` and `.JSONL` are JSON in upper case too. Zig read them as CSV.
 - After the closing `]` of a JSON array nothing is read. In Zig a second batch could return what follows it.
 - A JSON array may start after any amount of white space. In Zig some functions looked at the first 256 bytes only, and then failed or counted lines.
+- A sum too large for a number is `Infinity` in Node.js, as `inf` in Python. With Zig it was a `SyntaxError`.
 - Running out of memory is an `OutOfMemory` error, as in Zig, wherever the size depends on the data. A small allocation that fails still ends the process, and so does Linux itself when it has promised more memory than there is.
 
 ## Open questions

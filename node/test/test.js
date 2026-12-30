@@ -678,6 +678,8 @@ async function main() {
   check('null and undefined mean not given', L.scanArray(typed, none), [['1', '2'], ['3', '4']]);
   check('a negative limit means no limit', L.scanArray(typed, {limit: -1}).length, 2);
   fs.writeFileSync(typed, '\ufeffk,a\nx,1.7e308\nx,1.7e308\ny,-1.7e308\ny,-1.7e308\n');
+  check('a sum over the largest number', L.aggregate(typed, 'a', 'k = x').sum, Infinity);
+  check('sums over the largest number by group', Object.values(L.groupBy(typed, 'k', 'a')).map((g) => [g.sum, g.avg]), [[Infinity, Infinity], [-Infinity, -Infinity]]);
   check('a byte order mark is not part of a name', L.schema(typed), ['k', 'a']);
   fs.unlinkSync(typed);
 
