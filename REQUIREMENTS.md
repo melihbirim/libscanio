@@ -15,7 +15,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Every core for `topk`, `aggregate`, `group_by` and `scan_array` in every format, with the results of one thread to the last bit. `scan`, and `scan_array` with a limit, stay on one thread.
 - [x] Every core for validation: outcome, report and files, with the results of one thread.
 - [x] Every core for `order_by`, also with the results of one thread.
-- [ ] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV.
+- [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
