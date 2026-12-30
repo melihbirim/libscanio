@@ -59,7 +59,7 @@ def panel(x, y, title, values, unit):
         out.append(f'<text class="{"head" if engine == "libscanio" else "soft"}" x="{x + LABEL - 8}" y="{cy + 4}" text-anchor="end">{NAMES[engine]}</text>')
         left = x + LABEL
         if v is None:
-            out.append(f'<text class="soft" x="{left + 6}" y="{cy + 4}">not run: needs more memory than the machine has</text>')
+            out.append(f'<text class="soft" x="{left + 6}" y="{cy + 4}">out of memory</text>')
             continue
         w = max(v / top * room, 1)
         r = min(4, w / 2)
