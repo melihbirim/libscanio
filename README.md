@@ -99,6 +99,7 @@ scanio sample.csv --group-by cab_type --agg total_amount
 scanio stats app.ndjson                              # type, empty values, min, max, avg per column
 scanio freq app.ndjson level                         # how often each value occurs
 scanio top app.ndjson ms --where "level = error"     # the 10 rows with the largest ms
+scanio stats tweets.json --at statuses                # the rows are in a list inside the JSON object
 tail -f app.ndjson | scanio - --where "level = error" --columns time,msg
 ```
 

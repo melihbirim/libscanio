@@ -55,6 +55,10 @@ errors! {
     TooDeep,
     // Requests
     UnknownColumn,
+    // `at` names no list of the first object.
+    UnknownList,
+    // `at` is for an input that is one object.
+    SeveralObjects,
     BadSchema,
     BadPredicate,
     InvalidWhere,

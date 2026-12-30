@@ -8,6 +8,7 @@ use crate::import::write_csv_row;
 use crate::json::trim;
 use crate::json_value::{write_integer, write_json_string, write_json_strings, Json};
 use crate::memory::{copy, push, reserve, reserve_csv, reserve_json};
+use crate::mistake::Mistake;
 use crate::number::parse_numeric;
 use crate::parallel;
 use crate::query::{Format, Query, QueryOptions};
@@ -416,20 +417,22 @@ pub struct Validator {
     rows_invalid: u64,
     /// Where the rows come from, if other threads can read them too.
     path: Option<PathBuf>,
+    at: Option<Vec<u8>>,
     threads: usize,
     finished: bool,
 }
 
 impl Validator {
     pub fn open(path: impl AsRef<Path>, schema: &[u8]) -> Result<Validator> {
-        Self::open_as(path, None, schema)
+        Self::open_as(path, QueryOptions::default(), schema)
     }
 
-    /// `format` is taken from the file name by default.
-    pub fn open_as(path: impl AsRef<Path>, format: Option<Format>, schema: &[u8]) -> Result<Validator> {
+    /// Of `source` only `format` and `at` are used.
+    pub fn open_as(path: impl AsRef<Path>, source: QueryOptions, schema: &[u8]) -> Result<Validator> {
         let path = path.as_ref();
-        let v = Self::new(Query::open(path, QueryOptions { format, ..Default::default() })?, schema)?;
-        Ok(Validator { path: Some(path.to_owned()), ..v })
+        let (format, at) = (source.format, source.at);
+        let v = Self::new(Query::open(path, QueryOptions { format, at: at.clone(), ..Default::default() })?, schema)?;
+        Ok(Validator { path: Some(path.to_owned()), at, ..v })
     }
 
     /// Checks the rows of a query that has not been read from.
@@ -454,9 +457,15 @@ impl Validator {
             rows_valid: 0,
             rows_invalid: 0,
             path: None,
+            at: None,
             threads: 0,
             finished: false,
         })
+    }
+
+    /// See [`Query::mistake`].
+    pub fn mistake(&self) -> Option<Mistake> {
+        self.query.mistake()
     }
 
     /// How many threads [`Validator::check_all`] uses. Zero means one per CPU.
@@ -503,7 +512,7 @@ impl Validator {
             let before = (self.rows_valid, self.rows_invalid);
             (self.rows_valid, self.rows_invalid) = (0, 0);
             let (valid, invalid) = (&mut self.rows_valid, &mut self.rows_invalid);
-            if parallel::check(&path, self.query.format(), &self.checker, options, self.threads, |run| count(valid, invalid, run, &mut visit))? {
+            if parallel::check(&path, self.query.format(), self.at.take(), &self.checker, options, self.threads, |run| count(valid, invalid, run, &mut visit))? {
                 self.finished = true;
                 return Ok(());
             }
