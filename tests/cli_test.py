@@ -180,6 +180,67 @@ def random_checks(directory, seed, seconds):
     return files
 
 
+# ── nested JSON whose columns come late ──────────────────────────────
+
+def random_object(r, depth=0):
+    make = lambda: r.choice([None, r.randrange(100), r.random(), "", "text", 'q"\\é', True, [1, {"a": 2}], {}])
+    keys = r.sample(["a", "b", "c", "k\"é", "long key"], r.randint(0, 4))
+    return {k: random_object(r, depth + 1) if depth < 3 and r.random() < 0.3 else make() for k in keys}
+
+
+def as_field(value):
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def leaves(record, prefix=""):
+    """Name, value and whether it is an object with members, objects before their members."""
+    for key, value in record.items():
+        yield prefix + key, value, bool(value) and isinstance(value, dict)
+        if isinstance(value, dict):
+            yield from leaves(value, prefix + key + ".")
+
+
+def nested_model(records, kept):
+    names = [name for name, _, inner in leaves(records[0]) if not inner]
+    late, plain, objects = [n for n, _, inner in leaves(records[0]) if inner], set(), {n for n, _, i in leaves(records[0]) if i}
+    values = [{n: as_field(v) for n, v, _ in leaves(r)} for r in kept]
+    for record in kept:
+        for name, value, inner in leaves(record):
+            if name not in late and name not in names:
+                late.append(name)
+            if inner:
+                objects.add(name)
+            elif value is not None and value != {}:
+                plain.add(name)
+    names += [n for n in late if n in plain or n not in objects]
+    return model_stats(names, [[v.get(n, "") for n in names] for v in values])
+
+
+def nested_checks(directory, seed, seconds):
+    r = random.Random(seed)
+    end = time.time() + seconds
+    files = 0
+    while time.time() < end:
+        files += 1
+        usual = {"a": 1, "b": {"c": 2, "a": {"b": "x"}}, "c": None}
+        odd = r.choice([0.0005, 0.02, 1])
+        n = r.choice([1, 2, 10, 300]) if odd == 1 else 20_000
+        records = [{"n": i % 3, **(random_object(r) if r.random() < odd else usual)} for i in range(n)]
+        if r.random() < 0.2:
+            records[0] = {"n": 0}
+        lines = [json.dumps(x, ensure_ascii=r.random() < 0.5) for x in records]
+        text = "[" + ",".join(lines) + "]" if r.random() < 0.3 else "\n".join(lines)
+        path = directory / "nested.json"
+        path.write_bytes(text.encode())
+        for where, kept in [([], records), (["--where", "n = 1"], [x for x in records if x["n"] == 1])]:
+            want = nested_model(records, kept)
+            for source, got in [("file", run("stats", path, *where)), ("pipe", run("stats", "-", *where, stdin=text.encode()))]:
+                check(f"nested {seed} {files} {n} rows {source} {where}", (got[0], parse(got[1])), (0, want))
+    return files
+
+
 # ── fixed cases ──────────────────────────────────────────────────────
 
 LOG = ('{"t":"10:01","level":"error","user":{"id":7}}\n{"t":"10:02","level":"info"}\n'
@@ -210,6 +271,14 @@ def fixed_checks(d):
     check("CSV that looks like JSON", run("-", "--from", "csv", stdin=b"[a],b\n1,2\n")[1], "[a],b\n1,2\n")
     (d / "stats").write_text("a\n1\n")
     check("a file called stats", run(d / "stats")[1], "a\n1\n")
+
+    late = d / "late.ndjson"
+    late.write_text('{"a":1}\n' * 400_000 + '{"a":2,"last":{"x":5}}\n')
+    check("a column in the last record", run("stats", late)[1].splitlines()[-1], "last.x,integer,1,400000,5,5,5")
+    many = "{}\n" + "\n".join(json.dumps({f"k{i}": 1}) for i in range(100_001))
+    check("keys that are data", run("stats", "-", "--from", "json", stdin=many.encode())[::2],
+          (1, "scanio: scan failed: TooManyFields: more than 100000 different JSON keys\n"))
+    check("many keys", len(run("stats", "-", stdin=many.rpartition("\n")[0].encode())[1].splitlines()), 100_001)
 
     schema = d / "schema.json"
     schema.write_text('{"a": {"type": "integer"}}')
@@ -311,6 +380,6 @@ if __name__ == "__main__":
         fixed_checks(Path(directory))
         live_check()
         terminal_check(Path(directory))
-        files = random_checks(Path(directory), seed, seconds)
+        files = random_checks(Path(directory), seed, seconds) + nested_checks(Path(directory), seed, seconds)
     print(f"{checks - failures}/{checks} checks of the command passed, {files} random files")
     sys.exit(failures > 0)

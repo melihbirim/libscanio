@@ -98,6 +98,14 @@ impl NdjsonScanner {
         self.fields.seen().get(i).is_some_and(|&seen| seen)
     }
 
+    pub(crate) fn json_header(&self) -> &JsonHeader {
+        &self.header
+    }
+
+    pub(crate) fn is_usual(&self) -> bool {
+        self.fields.is_usual()
+    }
+
     pub(crate) fn into_header(self) -> JsonHeader {
         self.header
     }

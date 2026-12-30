@@ -17,11 +17,11 @@ use crate::number::parse_unsigned;
 use crate::row::{Row, Span};
 
 /// How deep objects may stand inside each other.
-const MAX_DEPTH: usize = 1024;
+pub(crate) const MAX_DEPTH: usize = 1024;
 
 /// An object under a longer key path stays one column, so that a huge key is
 /// not copied into the name of every column below it.
-const MAX_PREFIX: usize = 4096;
+pub(crate) const MAX_PREFIX: usize = 4096;
 
 /// Everything that is wrong with a record has this one name.
 fn invalid(e: Error) -> Error {
@@ -89,6 +89,23 @@ impl JsonHeader {
 
     pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
         self.names.extend_from_slice(names);
+    }
+
+    /// The names of the objects of the first record that are not columns.
+    pub(crate) fn objects(&self) -> Vec<Vec<u8>> {
+        fn add(node: &Node, prefix: &[u8], names: &mut Vec<Vec<u8>>) {
+            for (key, child) in &node.members {
+                if let Child::Object(inner) = child {
+                    let name = [prefix, key].concat();
+                    let inside = [&name, &b"."[..]].concat();
+                    names.push(name);
+                    add(inner, &inside, names);
+                }
+            }
+        }
+        let mut names = Vec::new();
+        add(&self.root, b"", &mut names);
+        names
     }
 
     fn extra(&self) -> &[Vec<u8>] {
@@ -173,12 +190,19 @@ pub(crate) struct JsonFields {
     decoded: Vec<u8>,
     /// Which of the columns that are not in the first record were in any record.
     seen: Vec<bool>,
+    usual: bool,
 }
 
 impl JsonFields {
     /// Whether each extra column was in at least one of the records read.
     pub(crate) fn seen(&self) -> &[bool] {
         &self.seen
+    }
+
+    /// Whether the record has the keys of the first one and no others. Only known
+    /// if all of its columns were read.
+    pub(crate) fn is_usual(&self) -> bool {
+        self.usual
     }
 
     pub(crate) fn seen_all(&self, header: &JsonHeader) -> bool {
@@ -251,10 +275,12 @@ impl JsonFields {
     fn read_in_order(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> bool {
         self.spans.clear();
         self.decoded.clear();
-        want <= header.plain && self.try_in_order(line, &header.steps[..want]).is_some()
+        let read = if want <= header.plain { self.try_in_order(line, &header.steps[..want]) } else { None };
+        self.usual = read == Some(End::Record);
+        read.is_some()
     }
 
-    fn try_in_order(&mut self, line: &[u8], steps: &[Step]) -> Option<()> {
+    fn try_in_order(&mut self, line: &[u8], steps: &[Step]) -> Option<End> {
         let skip_spaces = |mut p: usize| {
             while line.get(p) == Some(&b' ') {
                 p += 1;
@@ -323,13 +349,13 @@ impl JsonFields {
                 pos += 1;
             }
             match line.get(pos)? {
-                b'}' if depth == 1 => return Some(()),
+                b'}' if depth == 1 => return Some(End::Record),
                 b'}' => {
                     depth -= 1;
                     pos += 1;
                 }
                 // The rest is not looked at, but it must at least end.
-                b',' => return (trim(line, b" \t\r\n").last() == Some(&b'}')).then_some(()),
+                b',' => return (trim(line, b" \t\r\n").last() == Some(&b'}')).then_some(End::Column),
                 _ => return None,
             }
         }
@@ -380,6 +406,19 @@ impl JsonFields {
     }
 }
 
+/// What comes after the last column that was asked for.
+#[derive(PartialEq)]
+enum End {
+    Record,
+    /// Another member, which was not looked at.
+    Column,
+}
+
+/// Checks the object at `open`. Returns the position after it.
+pub(crate) fn skip_object(line: &[u8], open: usize, depth: usize) -> Result<usize> {
+    JsonFields::default().object(line, open, depth, None)
+}
+
 /// The end of a string that has no escapes. `None` if it has one.
 #[inline]
 fn plain_string_end(line: &[u8], start: usize) -> Option<usize> {
@@ -396,18 +435,18 @@ fn plain_string_end(line: &[u8], start: usize) -> Option<usize> {
     (line[end] == b'"').then_some(end)
 }
 
-fn object_start(line: &[u8]) -> Result<usize> {
+pub(crate) fn object_start(line: &[u8]) -> Result<usize> {
     next_structural(line, 0).filter(|&p| line[p] == b'{').ok_or(Error::InvalidJSON)
 }
 
-enum Member {
+pub(crate) enum Member {
     /// The object ended before this position.
     End(usize),
     /// Start and end of the key, and the colon.
     At(usize, usize, usize),
 }
 
-fn next_member(line: &[u8], mut pos: usize) -> Result<Member> {
+pub(crate) fn next_member(line: &[u8], mut pos: usize) -> Result<Member> {
     loop {
         let at = next_structural(line, pos).ok_or(Error::UnexpectedEnd)?;
         match line[at] {
@@ -423,7 +462,7 @@ fn next_member(line: &[u8], mut pos: usize) -> Result<Member> {
     }
 }
 
-enum Value {
+pub(crate) enum Value {
     /// A string without its quotes. A number, a literal or a list as it is
     /// written.
     Text(Span),
@@ -433,7 +472,7 @@ enum Value {
 }
 
 /// The value after `colon`, and the position after it.
-fn read_value(line: &[u8], colon: usize, depth: usize, decoded: &mut Vec<u8>) -> Result<(Value, usize)> {
+pub(crate) fn read_value(line: &[u8], colon: usize, depth: usize, decoded: &mut Vec<u8>) -> Result<(Value, usize)> {
     let at = next_structural(line, colon + 1).ok_or(Error::UnexpectedEnd)?;
     match line[at] {
         b'"' => {
@@ -458,7 +497,7 @@ fn read_value(line: &[u8], colon: usize, depth: usize, decoded: &mut Vec<u8>) ->
     }
 }
 
-fn read_string(line: &[u8], start: usize, end: usize, decoded: &mut Vec<u8>) -> Result<Span> {
+pub(crate) fn read_string(line: &[u8], start: usize, end: usize, decoded: &mut Vec<u8>) -> Result<Span> {
     let raw = &line[start..end];
     if memchr(b'\\', raw).is_none() {
         return Ok(Span::line(start, end));

@@ -8,21 +8,18 @@ mod args;
 mod output;
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Cursor, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use args::{Args, Command, OutputFormat, ValidateOutput, USAGE};
 use output::Output;
 use scanio_core::{
-    describe_error, last_column, parallel, parse_where, path_from_bytes, sample_columns, write_float, write_integer,
-    ColumnNames, Error, Format, OwnedRow, Query, QueryOptions, Validator,
+    describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer,
+    ColumnNames, Error, Format, OwnedRow, Query, QueryOptions, Validator, MAX_KEYS,
 };
 
 const MAX_SCHEMA_BYTES: u64 = 4 * 1024 * 1024;
-/// `stats` looks for JSON columns in this much of the start.
-const SAMPLE_BYTES: u64 = 1024 * 1024;
 const TOP_ROWS: usize = 10;
 
 /// What to print to stderr, and the exit code.
@@ -43,7 +40,11 @@ fn fail_path(code: u8, what: &str, path: &[u8], e: Error) -> Failure {
 /// A column that no record has is a wrong request, although it takes a whole scan
 /// to find out.
 fn fail_scan(what: &str, e: Error, extra: &[Vec<u8>]) -> Failure {
-    fail(if e == Error::UnknownColumn { 2 } else { 1 }, format!("{what} failed: {}", describe_error(e, extra)))
+    let mut why = describe_error(e, extra);
+    if e == Error::TooManyFields {
+        why += &format!(": more than {MAX_KEYS} different JSON keys");
+    }
+    fail(if e == Error::UnknownColumn { 2 } else { 1 }, format!("{what} failed: {why}"))
 }
 
 /// For a person, next to the output.
@@ -73,8 +74,6 @@ struct Input {
     source: Source,
     format: Format,
     names: ColumnNames,
-    /// The first part of it, for `stats`.
-    start: Vec<u8>,
 }
 
 enum Source {
@@ -90,30 +89,16 @@ impl Input {
     }
 
     fn try_open(args: &Args) -> Result<Input, Error> {
-        let mut start = Vec::new();
-        let samples = args.command == Command::Stats;
-        let query;
-        let source;
-        if args.path == b"-" {
-            let mut stdin: Box<dyn Read + Send> = Box::new(io::stdin());
-            if samples {
-                stdin.by_ref().take(SAMPLE_BYTES).read_to_end(&mut start)?;
-                stdin = Box::new(Cursor::new(start.clone()).chain(stdin));
-            }
-            query = Query::from_stream(stdin, args.from)?;
-            source = None;
+        let (query, path) = if args.path == b"-" {
+            (Query::from_stream(Box::new(io::stdin()), args.from)?, None)
         } else {
             let path = path_from_bytes(args.path)?;
-            query = Query::open(&path, QueryOptions { format: args.from, ..Default::default() })?;
-            if samples && query.format() == Format::Ndjson {
-                File::open(&path)?.take(SAMPLE_BYTES).read_to_end(&mut start)?;
-            }
-            source = Some(path);
-        }
+            (Query::open(&path, QueryOptions { format: args.from, ..Default::default() })?, Some(path))
+        };
         let format = query.format();
         let names = ColumnNames::new(query.header().to_vec(), format);
-        let source = source.map_or_else(|| Source::Pipe(Box::new(query)), Source::File);
-        Ok(Input { source, format, names, start })
+        let source = path.map_or_else(|| Source::Pipe(Box::new(query)), Source::File);
+        Ok(Input { source, format, names })
     }
 
     /// The columns of a comma-separated list.
@@ -224,23 +209,11 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
     Ok(())
 }
 
-fn stats(args: &Args, mut input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
-    if input.format == Format::Ndjson {
-        for name in sample_columns(&std::mem::take(&mut input.start)) {
-            input.column("column", &name)?;
-        }
-    }
-    let names = [input.names.header(), &input.names.extra()].concat();
-    let n = names.len();
-    let columns = input.read(
-        "scan",
-        options,
-        |path, options| parallel::stats(path, options, n, 0),
-        |q| scanio_core::stats(q, n),
-    )?;
+fn stats(args: &Args, input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {
+    let columns = input.read("scan", options, |path, options| parallel::stats(path, options, 0), scanio_core::stats)?;
     out.without_limit();
     let titles = ["column", "type", "count", "empty", "min", "max", "avg"];
-    for (at, (name, c)) in names.iter().zip(&columns).take(args.limit.unwrap_or(usize::MAX)).enumerate() {
+    for (at, (name, c)) in columns.iter().take(args.limit.unwrap_or(usize::MAX)).enumerate() {
         let (min, max) = c.range().unwrap_or_default();
         // Which values are JSON numbers depends on the column.
         let raw = |text: &[u8]| text.is_empty() || (c.is_number() && is_json_number(text));
@@ -265,7 +238,7 @@ fn freq(args: &Args, mut input: Input, options: QueryOptions, out: &mut Output) 
     )?;
     out.start(vec![args.column.to_vec(), b"count".to_vec()], vec![false, true]);
     for (value, n) in values.iter().take(args.limit.unwrap_or(usize::MAX)) {
-        if !out.row([&value[..], &integer(*n)].into_iter())? {
+        if !out.row([&value[..], &integer(n)].into_iter())? {
             break;
         }
     }

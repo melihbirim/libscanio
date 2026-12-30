@@ -16,6 +16,7 @@ use memchr::{memchr, memchr2};
 
 use crate::aggregate::{Aggregate, Groups};
 use crate::csv::Fields;
+use crate::counts::{Counts, Frequencies};
 use crate::error::{Error, Result};
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
@@ -25,7 +26,7 @@ use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
 use crate::reader::{first_text, is_blank, open_file, separates, without_cr, Blank, LineCount, ObjectScan, BOM};
 use crate::row::{OwnedRow, Row};
-use crate::stats::{most_frequent, ColumnStats};
+use crate::stats::{self, ColumnStats};
 use crate::validate::{CheckOptions, Checked, Checker};
 
 const WORKER_CHUNK: usize = 1024 * 1024;
@@ -402,9 +403,21 @@ impl<'a> Table<'a> {
         &self,
         range: Range,
         need: Need,
-        mut out: T,
+        out: T,
         wants: impl Fn(&T, Row<'_>) -> bool,
         take: impl Fn(&mut T, Row<'_>) -> Result<()>,
+    ) -> Result<T> {
+        self.read_records(range, need, out, wants, |out, row, _| take(out, row))
+    }
+
+    /// Like `read`. `take` also gets [`JsonFields::is_usual`].
+    fn read_records<T>(
+        &self,
+        range: Range,
+        need: Need,
+        mut out: T,
+        wants: impl Fn(&T, Row<'_>) -> bool,
+        take: impl Fn(&mut T, Row<'_>, bool) -> Result<()>,
     ) -> Result<T> {
         let QueryOptions { predicates, negate, .. } = self.options;
         let accepts = |out: &T, row: Row<'_>| matches(row, predicates, *negate) && wants(out, row);
@@ -422,7 +435,7 @@ impl<'a> Table<'a> {
                         if let Need::AllAfter(_) = need {
                             fields.split_rest(line, delimiter)?;
                         }
-                        take(&mut out, fields.row(line))?;
+                        take(&mut out, fields.row(line), false)?;
                     }
                     Ok(())
                 })?;
@@ -435,7 +448,7 @@ impl<'a> Table<'a> {
         let mut fields = JsonFields::default();
         let mut each = |record: &[u8]| {
             fields.read(record, header, want)?;
-            if accepts(&out, fields.row(record)) { take(&mut out, fields.row(record)) } else { Ok(()) }
+            if accepts(&out, fields.row(record)) { take(&mut out, fields.row(record), fields.is_usual()) } else { Ok(()) }
         };
         if let Layout::JsonArray(..) = self.layout {
             self.file.for_each_object(range, each)?;
@@ -725,59 +738,48 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
 }
 
 /// [`crate::frequencies`] for a file, in the same order.
-pub fn frequencies(path: impl AsRef<Path>, options: &QueryOptions, column: usize, threads: usize) -> Result<Vec<(Vec<u8>, usize)>> {
+pub fn frequencies(path: impl AsRef<Path>, options: &QueryOptions, column: usize, threads: usize) -> Result<Frequencies> {
     if is_special(options) {
         return crate::frequencies(&mut Query::open(path, options.clone())?, column);
     }
     frequency_blocks(&Table::open(path.as_ref(), options)?, column, threads, BLOCK)
 }
 
-fn frequency_blocks(table: &Table<'_>, column: usize, threads: usize, block: u64) -> Result<Vec<(Vec<u8>, usize)>> {
+fn frequency_blocks(table: &Table<'_>, column: usize, threads: usize, block: u64) -> Result<Frequencies> {
     let need = Need::Checked(table.last_column([column]));
-    let read = |_: &Groups, range| {
-        table.read(range, need, Groups::default(), |_, _| true, |groups, row| groups.tally(row.get(column).unwrap_or_default(), 1))
+    let read = |_: &Counts, range| {
+        table.read(range, need, Counts::default(), |_, _| true, |counts, row| counts.add(row.get(column).unwrap_or_default(), 1))
     };
-    let groups = table.read_blocks(threads, block, Groups::default(), read, |total, groups| {
-        for (value, a) in groups.entries() {
-            total.tally(value, a.count)?;
-        }
+    let counts = table.read_blocks(threads, block, Counts::default(), read, |total, counts| {
+        total.merge(&counts)?;
         Ok(true)
     })?;
-    most_frequent(groups)
+    counts.sorted()
 }
 
 /// [`crate::stats`] for a file, bit for bit.
-pub fn stats(path: impl AsRef<Path>, options: &QueryOptions, n: usize, threads: usize) -> Result<Vec<ColumnStats>> {
+pub fn stats(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> Result<Vec<(Vec<u8>, ColumnStats)>> {
     if is_special(options) {
-        return crate::stats(&mut Query::open(path, options.clone())?, n);
+        return crate::stats(&mut Query::open(path, options.clone())?);
     }
     // The numbers of a block are kept until they are added up.
-    stats_blocks(&Table::open(path.as_ref(), options)?, n, threads, BLOCK / 8)
+    stats_blocks(&Table::open(path.as_ref(), options)?, threads, BLOCK / 8)
 }
 
-fn stats_blocks(table: &Table<'_>, n: usize, threads: usize, block: u64) -> Result<Vec<ColumnStats>> {
-    type Part = (ColumnStats, Vec<f64>);
-    let read = |total: &Vec<ColumnStats>, range| {
-        // A column that has text already needs no numbers.
-        let part: Vec<Part> = total.iter().map(|t| (t.kinds(), Vec::new())).collect();
-        table.read(range, Need::UpTo(None), part, |_, _| true, |part, row| {
-            for (i, (column, numbers)) in part.iter_mut().enumerate() {
-                if let Some(number) = column.add(row.get(i).unwrap_or_default())? {
-                    push(numbers, number)?;
-                }
-            }
-            Ok(())
-        })
+fn stats_blocks(table: &Table<'_>, threads: usize, block: u64) -> Result<Vec<(Vec<u8>, ColumnStats)>> {
+    let header = match &table.layout {
+        Layout::Csv(_) => None,
+        Layout::JsonLines(header) | Layout::JsonArray(header, _) => Some(header),
     };
-    table.read_blocks(threads, block, vec![ColumnStats::default(); n], read, |total, part| {
-        for (total, (column, numbers)) in total.iter_mut().zip(part) {
-            total.merge(&column)?;
-            if total.is_number() {
-                numbers.into_iter().for_each(|v| total.add_to_sum(v));
-            }
-        }
+    let start = stats::Table::new(table.header.len(), header)?;
+    let read = |total: &stats::Table, range| {
+        table.read_records(range, Need::UpTo(None), total.next(header)?, |_, _| true, stats::Table::add)
+    };
+    let total = table.read_blocks(threads, block, start, read, |total, part| {
+        total.merge(part)?;
         Ok(true)
-    })
+    })?;
+    Ok(total.finish(&table.header))
 }
 
 /// [`crate::top_k`] for a file, with the same rows in the same order even if
@@ -911,7 +913,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("scanio_stats_blocks_{}.csv", std::process::id()));
         std::fs::write(&path, &text).unwrap();
         let open = || Query::open(&path, QueryOptions::default()).unwrap();
-        let want = crate::stats(&mut open(), 7).unwrap();
+        let want = crate::stats(&mut open()).unwrap();
+        let named = want.clone();
+        let want: Vec<_> = named.iter().map(|(_, c)| c.clone()).collect();
         let types: Vec<_> = want.iter().map(ColumnStats::type_name).collect();
         assert_eq!(types, ["integer", "string", "float", "datetime", "boolean", "string", "empty"]);
         // Their floats are equal.
@@ -923,8 +927,42 @@ mod tests {
         let table = Table::open(&path, &options).unwrap();
         for threads in [1, 2, 3, 8] {
             for block in [9, 100, 4096, 1 << 20] {
-                assert_eq!(stats_blocks(&table, 7, threads, block).unwrap(), want, "{threads} threads, blocks of {block}");
-                assert_eq!(frequency_blocks(&table, 1, threads, block).unwrap(), crate::frequencies(&mut open(), 1).unwrap());
+                assert_eq!(stats_blocks(&table, threads, block).unwrap(), named, "{threads} threads, blocks of {block}");
+                let (got, want) = (frequency_blocks(&table, 1, threads, block).unwrap(), crate::frequencies(&mut open(), 1).unwrap());
+                assert!(got.iter().eq(want.iter()));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn json_columns_that_come_late_in_blocks() {
+        let mut lines = vec![r#"{"a":1,"user":{"id":1},"n":null}"#.to_string()];
+        for i in 0..2000 {
+            lines.push(match i % 1000 {
+                400 => r#"{"a":1,"user":{"id":2,"late":{"x":5}},"n":0.1}"#.into(),
+                401 => r#"{"a":1,"user":null}"#.into(),
+                402 => r#"{"b":0.3,"user":{},"n":{"m":[1]}}"#.into(),
+                700 => r#"{"a":1,"o":{"p":1}}"#.into(),
+                500.. => format!(r#"{{"a":{i},"user":{{"id":3}},"n":2,"b":{}}}"#, i as f64 * 0.1),
+                _ => r#"{"a":1,"user":{"id":1},"n":null}"#.into(),
+            });
+        }
+        lines.push(r#"{"o":"text","e":{},"b":7,"b":8,"z":null,"\u0065s\"c":1}"#.into());
+        let path = std::env::temp_dir().join(format!("scanio_late_blocks_{}.ndjson", std::process::id()));
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let options = QueryOptions::default();
+        let want = crate::stats(&mut Query::open(&path, options.clone()).unwrap()).unwrap();
+        let of = |name: &str| &want.iter().find(|c| c.0 == name.as_bytes()).unwrap().1;
+        let names: Vec<_> = want.iter().map(|c| String::from_utf8_lossy(&c.0)).collect();
+        assert_eq!(names, ["a", "user.id", "n", "user.late.x", "b", "n.m", "o", "o.p", "e", "z", "es\"c"]);
+        assert_eq!((of("b").count, of("b").range()), (1001, Some((&b"0.3"[..], &b"199.9"[..]))));
+        assert_eq!((of("o").type_name(), of("e").count, of("z").type_name()), ("string", 1, "empty"));
+        assert!(want.iter().all(|c| c.1.count + c.1.empty == lines.len()));
+        let table = Table::open(&path, &options).unwrap();
+        for threads in [1, 2, 3, 8] {
+            for block in [9, 100, 4096, 1 << 20] {
+                assert_eq!(stats_blocks(&table, threads, block).unwrap(), want, "{threads} threads, blocks of {block}");
             }
         }
         std::fs::remove_file(&path).unwrap();
