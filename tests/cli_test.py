@@ -4,7 +4,7 @@
 
 Every query runs on a file and through a pipe, and must print the same.
 """
-import csv, datetime, io, json, os, random, subprocess, sys, tempfile, threading, time
+import csv, datetime, io, json, os, random, select, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -433,21 +433,25 @@ def terminal_check(d):
     # Rows of a pipe are in the terminal before the pipe ends, and end after 20.
     main, side = pty.openpty()
     p = subprocess.Popen([SCANIO, "-"], stdin=subprocess.PIPE, stdout=side, stderr=side)
-    os.close(side)
+    # side stays open: when nothing has it open, macOS drops what was not read yet.
     killer = threading.Timer(20, p.kill)
     killer.start()
     p.stdin.write(b"name,n\nabc,1\n")
     p.stdin.flush()
     out = b""
-    while out.count(b"\n") < 3:
+    while out.count(b"\n") < 3 and select.select([main], [], [], 20)[0]:
         out += os.read(main, 65536)
     check("live table", out.decode().replace("\r", ""), "name  n\n----  -\nabc   1\n")
     p.stdin.write(b"abc,2\n" * 30)
     p.stdin.flush()  # but not closed
     check("a live table ends", p.wait(), 0)
     killer.cancel()
-    check("live table rows", os.read(main, 65536).decode().count("abc"), 19)
+    out = b""
+    while select.select([main], [], [], 1)[0]:
+        out += os.read(main, 65536)
+    check("live table rows", out.decode().count("abc"), 19)
     os.close(main)
+    os.close(side)
     p = subprocess.Popen(f"'{SCANIO}' '{path}' --format csv | head -1; echo ${{PIPESTATUS[0]}}", shell=True, executable="/bin/bash",
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     check("head", p.communicate()[0].splitlines()[1], "0")
