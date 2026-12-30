@@ -107,6 +107,21 @@ In a terminal the output is a table with the first 20 rows; `--limit` shows more
 In a pipe or a file it is CSV with every row, after a line with the column names
 that `--no-header` leaves out.
 
+Next to other commands, on 1M taxi rows (4-core Linux VM, Intel Xeon 2.10 GHz):
+
+| | scanio | jq | qsv | DuckDB |
+|---|---|---|---|---|
+| count with a filter, 425 MB CSV | **0.066 s** | – | – | 0.423 s |
+| how often each value occurs, same CSV | **0.090 s** | – | 1.4 s, 0.28 s with an index | 0.459 s |
+| statistics of every column, same CSV | **0.770 s** | – | 3.2 s, 0.83 s with an index | 2.0 s |
+| count with a filter, 1.4 GB NDJSON | **0.283 s** | 17.2 s | – | 0.718 s |
+| how often each value occurs, same NDJSON | **0.305 s** | 20.9 s | – | 0.711 s |
+
+qsv counts rows faster once it has an index. Take jq to change the shape of
+JSON, qsv for its many CSV commands, DuckDB for SQL, joins and Parquet, and
+`scanio` for a quick question about a large file or a pipe.
+[Every number and command](docs/BENCHMARKS.md#in-the-terminal-jq-qsv-and-duckdb).
+
 Not a general query language: one file, flags, no joins, no multi-column
 GROUP BY, no SQL. `--group-by`/`--agg` cover the single-column case; for
 anything past that (joins, multi-column GROUP BY, real SQL), see
