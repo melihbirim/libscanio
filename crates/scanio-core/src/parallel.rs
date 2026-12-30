@@ -23,7 +23,7 @@ use crate::memory::{append, push, reserve, with_room, zeroed};
 use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
-use crate::reader::{first_text, is_blank, without_cr, Blank, LineCount, ObjectScan, BOM};
+use crate::reader::{first_text, is_blank, open_file, separates, without_cr, Blank, LineCount, ObjectScan, BOM};
 use crate::row::{OwnedRow, Row};
 use crate::validate::{CheckOptions, Checked, Checker};
 
@@ -53,11 +53,7 @@ struct SharedFile {
 
 impl SharedFile {
     fn open(path: &Path) -> Result<SharedFile> {
-        let file = File::open(path)?;
-        let size = file.metadata()?.len();
-        if size == 0 {
-            return Err(Error::EmptyFile);
-        }
+        let (file, size) = open_file(path)?;
         let mut shared = SharedFile { file, start: 0, size };
         let mut head = [0; BOM.len()];
         if shared.read_at(&mut head, 0)? == BOM.len() && head == BOM {
@@ -121,7 +117,8 @@ impl SharedFile {
         }
     }
 
-    /// Calls `f` with each `{...}` in `range`, up to the end of the array.
+    /// Calls `f` with each `{...}` in `range`, up to the end of the array. The
+    /// range that goes to the end of the file must have that end.
     fn for_each_object(&self, range: Range, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut partial: Vec<u8> = Vec::new();
         let mut scan = ObjectScan::default();
@@ -131,7 +128,11 @@ impl SharedFile {
             while !ended {
                 let mut start = pos;
                 if !scan.started() {
-                    let Some(i) = memchr2(b'{', b']', &chunk[pos..]) else { return Ok(()) };
+                    let found = memchr2(b'{', b']', &chunk[pos..]);
+                    if !separates(&chunk[pos..found.map_or(chunk.len(), |i| pos + i)]) {
+                        return Err(Error::InvalidJson);
+                    }
+                    let Some(i) = found else { return Ok(()) };
                     start = pos + i;
                     pos = start + 1;
                     if chunk[start] == b']' {
@@ -154,20 +155,25 @@ impl SharedFile {
             }
             Ok(())
         })?;
-        if scan.started() { Err(Error::InvalidJson) } else { Ok(()) }
+        let complete = ended || (!scan.started() && range.end < self.size);
+        if complete { Ok(()) } else { Err(Error::InvalidJson) }
     }
 
-    /// Calls `f` with the position after each object of a JSON array. Returns
-    /// where the array ends.
-    fn for_each_object_end(&self, mut f: impl FnMut(u64)) -> Result<u64> {
+    /// Calls `f` with the position after each object of a JSON array whose first
+    /// one is at or after `start`. Returns where the array ends.
+    fn for_each_object_end(&self, start: u64, mut f: impl FnMut(u64)) -> Result<u64> {
         let mut scan = ObjectScan::default();
-        let mut base = self.start;
+        let mut base = start;
         let mut array_end = None;
-        self.for_each_chunk(self.whole(), |chunk| {
+        self.for_each_chunk(Range { start, end: self.size }, |chunk| {
             let mut pos = 0;
             while array_end.is_none() {
                 if !scan.started() {
-                    let Some(i) = memchr2(b'{', b']', &chunk[pos..]) else { break };
+                    let found = memchr2(b'{', b']', &chunk[pos..]);
+                    if !separates(&chunk[pos..found.map_or(chunk.len(), |i| pos + i)]) {
+                        return Err(Error::InvalidJson);
+                    }
+                    let Some(i) = found else { break };
                     pos += i + 1;
                     if chunk[pos - 1] == b']' {
                         array_end = Some(base + pos as u64);
@@ -182,11 +188,7 @@ impl SharedFile {
             base += chunk.len() as u64;
             Ok(())
         })?;
-        if scan.started() { Err(Error::InvalidJson) } else { Ok(array_end.unwrap_or(self.size)) }
-    }
-
-    fn whole(&self) -> Range {
-        Range { start: self.start, end: self.size }
+        array_end.ok_or(Error::InvalidJson)
     }
 
     /// The start of the first line that begins after `pos`.
@@ -220,14 +222,14 @@ impl SharedFile {
     }
 
     /// Cuts the objects of an array into at most `n` ranges.
-    fn split_objects(&self, n: usize) -> Result<Vec<Range>> {
+    fn split_objects(&self, start: u64, n: usize) -> Result<Vec<Range>> {
         if n == 1 {
-            return Ok(vec![self.whole()]);
+            return Ok(vec![Range { start, end: self.size }]);
         }
         let step = self.size / n as u64;
         let mut ranges = with_room(n)?;
-        let mut from = self.start;
-        let array_end = self.for_each_object_end(|end| {
+        let mut from = start;
+        let array_end = self.for_each_object_end(start, |end| {
             if end >= from + step && ranges.len() + 1 < n {
                 ranges.push(Range { start: from, end });
                 from = end;
@@ -237,22 +239,23 @@ impl SharedFile {
         Ok(ranges)
     }
 
-    /// The file name decides that it is JSON, as in [`Query::open`]. A CSV file may
-    /// well start with a bracket.
-    fn is_json_array(&self, format: Format) -> Result<bool> {
+    /// The position after the `[` if the file is a JSON array. The file name
+    /// decides that it is JSON, as in [`Query::open`]. A CSV file may well start
+    /// with a bracket.
+    fn array_start(&self, format: Format) -> Result<Option<u64>> {
         let mut buf = [0; 256];
         let mut pos = self.start;
         while format == Format::Ndjson {
             let n = self.read_at(&mut buf, pos)?;
             if let Some(i) = first_text(&buf[..n]) {
-                return Ok(buf[i] == b'[');
+                return Ok((buf[i] == b'[').then_some(pos + i as u64 + 1));
             }
             if n == 0 {
                 break;
             }
             pos += n as u64;
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -298,12 +301,16 @@ fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
     let path = path.as_ref();
     let file = SharedFile::open(path)?;
-    if file.is_json_array(Format::of(path))? {
+    if let Some(start) = file.array_start(Format::of(path))? {
         let mut n = 0;
-        file.for_each_object_end(|_| n += 1)?;
+        file.for_each_object_end(start, |_| n += 1)?;
         return Ok(n);
     }
     let format = Format::of(path);
+    // The rows are not read, but without line ends there is nothing to count.
+    if format == Format::Csv && Query::open(path, QueryOptions::default()).err() == Some(Error::UnsupportedLineEnding) {
+        return Err(Error::UnsupportedLineEnding);
+    }
     let ranges = file.split_lines(file.start, thread_count(threads, file.size))?;
     let lines = sum(run(ranges, |range| {
         let mut lines = LineCount::new(if format == Format::Csv { Blank::Count } else { Blank::Skip });
@@ -334,7 +341,8 @@ enum Layout {
     /// Rows start after the header line, at this position.
     Csv(u64),
     JsonLines(JsonHeader),
-    JsonArray(JsonHeader),
+    /// Objects start at or after this position.
+    JsonArray(JsonHeader, u64),
 }
 
 /// Which columns of a row are looked at.
@@ -360,10 +368,14 @@ impl<'a> Table<'a> {
         let header = q.header().to_vec();
         let layout = match q.into_json_header() {
             None => Layout::Csv(file.after_next_newline(0)?),
-            Some(h) if file.is_json_array(Format::Ndjson)? => Layout::JsonArray(h),
-            Some(h) => Layout::JsonLines(h),
+            Some(h) => match file.array_start(Format::Ndjson)? {
+                Some(start) => Layout::JsonArray(h, start),
+                None => Layout::JsonLines(h),
+            },
         };
-        let seen = options.extra_columns.iter().map(|_| AtomicBool::new(false)).collect();
+        // Without records nothing says which columns exist.
+        let no_records = matches!(&layout, Layout::JsonArray(h, _) if h.no_records);
+        let seen = options.extra_columns.iter().map(|_| AtomicBool::new(no_records)).collect();
         Ok(Table { file, options, header, layout, seen })
     }
 
@@ -376,7 +388,7 @@ impl<'a> Table<'a> {
         match self.layout {
             Layout::Csv(start) => self.file.split_lines(start, n),
             Layout::JsonLines(_) => self.file.split_lines(self.file.start, n),
-            Layout::JsonArray(_) => self.file.split_objects(n),
+            Layout::JsonArray(_, start) => self.file.split_objects(start, n),
         }
     }
 
@@ -412,7 +424,7 @@ impl<'a> Table<'a> {
                 })?;
                 return Ok(out);
             }
-            Layout::JsonLines(header) | Layout::JsonArray(header) => header,
+            Layout::JsonLines(header) | Layout::JsonArray(header, _) => header,
         };
         let all = header.names.len();
         let want = if let Need::UpTo(Some(column)) = need { all.min(column.saturating_add(1)) } else { all };
@@ -421,7 +433,7 @@ impl<'a> Table<'a> {
             fields.read(record, header, want)?;
             if accepts(&out, fields.row(record)) { take(&mut out, fields.row(record)) } else { Ok(()) }
         };
-        if let Layout::JsonArray(_) = self.layout {
+        if let Layout::JsonArray(..) = self.layout {
             self.file.for_each_object(range, each)?;
         } else {
             self.file.for_each_line(range, |line| if is_blank(line) { Ok(()) } else { each(line) })?;
@@ -522,15 +534,19 @@ impl Column {
 pub struct Columns {
     pub columns: Vec<Column>,
     pub n_rows: usize,
+    /// A row had more or fewer fields than there are columns. Not set if only
+    /// some columns were asked for.
+    pub ragged: bool,
 }
 
 impl Columns {
     pub fn new(n_columns: usize) -> Columns {
-        Columns { columns: vec![Column { data: Vec::new(), offsets: vec![0] }; n_columns], n_rows: 0 }
+        Columns { columns: vec![Column { data: Vec::new(), offsets: vec![0] }; n_columns], n_rows: 0, ragged: false }
     }
 
     /// Fields past the last column are dropped. Missing ones are empty.
     pub fn push(&mut self, row: Row<'_>) -> Result<()> {
+        self.ragged |= row.len() != self.columns.len();
         self.push_fields((0..self.columns.len()).map(|i| row.get(i).unwrap_or_default()))
     }
 
@@ -547,6 +563,7 @@ impl Columns {
         let mut all = parts.next().unwrap_or_else(|| Columns::new(n_columns));
         for part in parts {
             all.n_rows += part.n_rows;
+            all.ragged |= part.ragged;
             for (to, from) in all.columns.iter_mut().zip(part.columns) {
                 let base = to.data.len();
                 if u32::try_from(base + from.data.len()).is_err() {
@@ -577,7 +594,7 @@ pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usi
     let parts = run(ranges, |range| {
         table.read(range, need, Columns::new(n_columns), |_, _| true, |out, row| match &options.columns {
             Some(columns) => out.push_fields(columns.iter().map(|&c| row.get(c).unwrap_or_default())),
-            None => out.push(row),
+            None => out.push(row.head(table.visible())),
         })
     })?;
     let parts = all(parts)?;
@@ -600,10 +617,10 @@ pub(crate) fn check(
     if thread_count(threads, table.bytes()) == 1 {
         return Ok(false);
     }
-    if let Layout::JsonArray(_) = table.layout {
+    if let Layout::JsonArray(_, start) = table.layout {
         // Finding the ranges reads the whole file. That is a waste if an early
         // row ends the search, and hides which error comes first.
-        if options.stop_at_invalid || table.file.for_each_object_end(|_| ()).is_err() {
+        if options.stop_at_invalid || table.file.for_each_object_end(start, |_| ()).is_err() {
             return Ok(false);
         }
     }

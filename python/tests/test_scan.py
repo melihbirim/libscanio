@@ -821,6 +821,33 @@ with tempfile.TemporaryDirectory() as td:
     check('nothing after the array, in batches', [list(libscanio.scan_batches(path, batch_size=n)) for n in (1, 2, 3)],
           [[[{'a': '1'}], [{'a': '2'}]]] + [[[{'a': '1'}, {'a': '2'}]]] * 2)
 
+    path = os.path.join(td, 'ragged.csv')
+    with open(path, 'w') as f:
+        f.write('a,b\n1,2\n3\n4,5,6\n' + '7,8\n' * 100_000)
+    want = [('1', '2'), ('3',), ('4', '5', '6')]
+    check('scan_array keeps rows of any length', libscanio.scan_array(path)[:3], want)
+    check('scan_array keeps rows of any length, with a limit', libscanio.scan_array(path, limit=3), want)
+    check('scan_array keeps rows of any length, as dictionaries', libscanio.scan_array(path, as_dict=True), list(libscanio.scan(path)))
+    check('scan_array of some columns fills missing fields', libscanio.scan_array(path, columns=['b'], limit=None)[:3], [('2',), ('',), ('5',)])
+    path = os.path.join(td, 'empty.json')
+    with open(path, 'w') as f:
+        f.write('[]')
+    check('an empty array', (libscanio.schema(path), libscanio.scan_array(path, where='a = 1'), libscanio.count(path, where='a = 1'),
+                             libscanio.aggregate(path, 'a')['count'], libscanio.validate(path, {'a': {'type': 'integer'}})), ([], [], 0, 0, True))
+
+for text, n in {'a = 1': 1, 'b =': 1, 'b !=': 1, 'a IN(1,2)': 2, 'b = x or y': 0}.items():
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, 'w.csv')
+        with open(path, 'w') as f:
+            f.write('a,b\n1,\n2,z\n')
+        check(f'where {text}', libscanio.count(path, where=text), n)
+        for wrong in ('a == 1', 'a <> 1', 'a => 1', 'a = "1"', "a = '1'", "a IN ('1', '2')", 'a = 1 OR a = 2', 'a = 1 and b = z', 'a = 1 or b IN (z)'):
+            try:
+                got = libscanio.count(path, where=wrong)
+            except libscanio.ScanError as e:
+                got = 'invalid WHERE' in str(e) or 'unknown column' in str(e)
+            check(f'where {wrong} is an error', got, True)
+
 # Out of memory is an exception, and the process goes on. Only Linux enforces
 # this limit.
 if sys.platform == 'linux':

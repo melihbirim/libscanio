@@ -56,20 +56,26 @@ impl NdjsonScanner {
     fn start(mut reader: ChunkReader, options: NdjsonOptions) -> Result<NdjsonScanner> {
         let limits = options.limits;
         let is_array = reader.starts_an_array()?;
-        let first = next_record(&mut reader, is_array, &limits)?.ok_or(Error::EmptyFile)?;
-        let first = reader.get(first);
-        limits.check_json_fields(first)?;
-        let mut header = JsonHeader::from_object(first)?;
+        let (first, mut header) = match next_record(&mut reader, is_array, &limits)? {
+            Some(first) => {
+                let first = reader.get(first);
+                limits.check_json_fields(first)?;
+                (copy(first)?, JsonHeader::from_object(first)?)
+            }
+            // `[]` is a table without rows.
+            None if is_array => (Vec::new(), JsonHeader::without_records()?),
+            None => return Err(Error::EmptyFile),
+        };
         header.add_columns(&options.extra_columns);
         let columns = header.names.len();
         Ok(NdjsonScanner {
-            first: copy(first)?,
+            first,
+            first_used: header.no_records,
             reader,
             limits,
             is_array,
             header,
             want: options.stop_after_column.map_or(columns, |s| s.saturating_add(1).min(columns)),
-            first_used: false,
             record: None,
             fields: JsonFields::default(),
             failed: None,
@@ -108,7 +114,8 @@ impl NdjsonScanner {
         if self.first_used {
             self.record = next_record(&mut self.reader, self.is_array, &self.limits)?;
             if self.record.is_none() {
-                if self.want > self.header.first && !self.fields.seen_all(&self.header) {
+                // Without records nothing says which columns exist.
+                if self.want > self.header.first && !self.header.no_records && !self.fields.seen_all(&self.header) {
                     return Err(Error::UnknownColumn);
                 }
                 return Ok(false);

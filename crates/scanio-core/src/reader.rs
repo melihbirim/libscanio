@@ -21,6 +21,27 @@ enum Input {
     Bytes(Cursor<Vec<u8>>),
 }
 
+/// Opens a file that can be read more than once, and returns its size.
+pub(crate) fn open_file(path: &Path) -> Result<(File, u64)> {
+    // Before opening, because that waits if nothing writes to a pipe yet.
+    let kind = std::fs::metadata(path)?;
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(Error::NotAFile);
+    }
+    let file = File::open(path)?;
+    match file.metadata()?.len() {
+        0 => Err(Error::EmptyFile),
+        size => Ok((file, size)),
+    }
+}
+
+/// Whether only white space and commas are in `data`, the text between two
+/// objects of an array.
+#[inline]
+pub(crate) fn separates(data: &[u8]) -> bool {
+    data.iter().all(|c| matches!(c, b',' | b' ' | b'\t' | b'\n' | b'\r'))
+}
+
 /// Where the current record is. Records that fit in one chunk stay in the
 /// chunk; the others are assembled in `joined`.
 #[derive(Clone, Copy)]
@@ -35,6 +56,8 @@ pub(crate) struct ChunkReader {
     len: usize,
     pos: usize,
     eof: bool,
+    /// The closing `]` of an array has been read.
+    array_ended: bool,
     joined: Vec<u8>,
 }
 
@@ -96,10 +119,7 @@ impl ChunkReader {
         if chunk_size == 0 {
             return Err(Error::InvalidChunkSize);
         }
-        let mut file = File::open(path)?;
-        if file.metadata()?.len() == 0 {
-            return Err(Error::EmptyFile);
-        }
+        let (mut file, _) = open_file(path)?;
         let mut start = Vec::with_capacity(BOM.len());
         Read::by_ref(&mut file).take(BOM.len() as u64).read_to_end(&mut start)?;
         if start != BOM {
@@ -122,7 +142,7 @@ impl ChunkReader {
     }
 
     fn new(input: Input, chunk_size: usize) -> Result<ChunkReader> {
-        Ok(ChunkReader { input, chunk: zeroed(chunk_size)?, len: 0, pos: 0, eof: false, joined: Vec::new() })
+        Ok(ChunkReader { input, chunk: zeroed(chunk_size)?, len: 0, pos: 0, eof: false, array_ended: false, joined: Vec::new() })
     }
 
     pub(crate) fn fill(&mut self) -> Result<()> {
@@ -143,12 +163,14 @@ impl ChunkReader {
         Ok(())
     }
 
-    /// Skips white space. Whether a `[` comes next.
+    /// Skips white space, and a `[` if it comes next.
     pub(crate) fn starts_an_array(&mut self) -> Result<bool> {
         while !self.eof {
             if let Some(i) = first_text(self.pending()) {
                 self.pos += i;
-                return Ok(self.chunk[self.pos] == b'[');
+                let is_array = self.chunk[self.pos] == b'[';
+                self.pos += is_array as usize;
+                return Ok(is_array);
             }
             self.fill()?;
         }
@@ -199,19 +221,26 @@ impl ChunkReader {
         }
     }
 
-    /// The next `{...}` of a JSON array. `None` at the closing `]`.
+    /// The next `{...}` of a JSON array. `None` at the closing `]`, and an error
+    /// if the input ends without one.
     pub(crate) fn next_object(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
         self.joined.clear();
+        // What follows the `]` is not read.
+        if self.array_ended {
+            return Ok(None);
+        }
         let mut scan = ObjectScan::default();
         loop {
             let mut start = self.pos;
             if !scan.started() {
-                match memchr::memchr2(b'{', b']', self.pending()) {
+                let found = memchr::memchr2(b'{', b']', self.pending());
+                if !separates(&self.pending()[..found.unwrap_or(self.len - self.pos)]) {
+                    return Err(Error::InvalidJson);
+                }
+                match found {
                     None => self.pos = self.len,
                     Some(i) if self.chunk[start + i] == b']' => {
-                        // What follows is not read, now or by a later call.
-                        self.pos = self.len;
-                        self.eof = true;
+                        self.array_ended = true;
                         return Ok(None);
                     }
                     Some(i) => {
@@ -235,7 +264,7 @@ impl ChunkReader {
                 }
             }
             if self.eof {
-                return if scan.started() { Err(Error::InvalidJson) } else { Ok(None) };
+                return Err(Error::InvalidJson);
             }
             self.fill()?;
         }

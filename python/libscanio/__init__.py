@@ -37,7 +37,7 @@ _WHERE_PATTERNS = None
 
 
 def _where_patterns():
-    """(condition, IN) patterns, compiled on first use.
+    """(condition, IN, second condition) patterns, compiled on first use.
 
     Deferred so `import re` is paid only by callers that actually pass a
     WHERE clause, not by every import of this module.
@@ -47,8 +47,9 @@ def _where_patterns():
         import re
 
         _WHERE_PATTERNS = (
-            re.compile(r"^(.+?)\s*(>=|<=|!=|>|<|=)\s*(.+)$"),
+            re.compile(r"^(.+?)\s*(>=|<=|!=|>|<|=)(.*)$"),
             re.compile(r"^([^<>=]+?)\s+IN\s*\((.*)\)$"),
+            re.compile(r"[ \t](or|and)[ \t](.*[=<>]|(.*[ \t])?in[ \t]*\()", re.IGNORECASE),
         )
     return _WHERE_PATTERNS
 
@@ -117,10 +118,18 @@ def _probe(path):
         _call("close", probe)
 
 
+def _is_quoted(value):
+    return len(value) > 1 and value[0] == value[-1] and value[0] in "\"'"
+
+
 def _parse_where(names, where):
-    """Compile the existing AND/IN syntax into native-owned options once."""
+    """Compile the existing AND/IN syntax into native-owned options once.
+
+    Values are taken literally. What looks like other SQL is an error, because
+    taken literally it would match nothing or too much.
+    """
     predicates = []
-    cond_re, in_re = _where_patterns()
+    cond_re, in_re, second_re = _where_patterns()
     for part in where.split(" AND "):
         part = part.strip()
         match = in_re.match(part)
@@ -129,13 +138,22 @@ def _parse_where(names, where):
             values = [v.strip() for v in values.split(",") if v.strip()]
             if not values:
                 raise ScanError(f'invalid IN condition (no values): "{part}"')
+            if any(map(_is_quoted, [match[2].strip(), *values])):
+                raise ScanError(f'invalid WHERE condition (write values without quotes): "{part}"')
             predicates.append({"column": names.resolve(col), "op": _OP_IN, "values": values})
             continue
         match = cond_re.match(part)
         if not match:
             raise ScanError(f'invalid WHERE condition: "{part}"')
-        col, op, value = match.groups()
-        predicates.append({"column": names.resolve(col), "op": _OP_MAP[op], "value": value.strip()})
+        col, op, rest = match.groups()
+        value = rest.strip()
+        if rest[:1] in ("=", "<", ">"):
+            raise ScanError(f'invalid WHERE condition (operators are = != > >= < <=): "{part}"')
+        if _is_quoted(value):
+            raise ScanError(f'invalid WHERE condition (write values without quotes): "{part}"')
+        if second_re.search(value):
+            raise ScanError(f'invalid WHERE condition (only AND in capitals joins conditions): "{part}"')
+        predicates.append({"column": names.resolve(col), "op": _OP_MAP[op], "value": value})
     return predicates
 
 
@@ -214,8 +232,8 @@ def scan_array(path, columns=None, where=None, limit=None, as_dict=False, negate
     """Materialize matching rows as tuples or dictionaries, created in CPython.
 
     Without a limit, every core reads the file and the rows are created from the
-    collected columns. With one, rows come from native batches. Memory grows with
-    the results.
+    collected columns. With one, or if a CSV row is longer or shorter than the
+    header, rows come from native batches. Memory grows with the results.
     """
     ctx = _open_query(path, columns, where, limit, negate)
     try:
@@ -223,8 +241,9 @@ def scan_array(path, columns=None, where=None, limit=None, as_dict=False, negate
             try:
                 return _call("columnar_rows", _call("columnar", ctx), as_dict)
             except ScanError as e:
-                # Over 4 GiB in one column. Batches have no such limit.
-                if columns is None or "ColumnTooLarge" not in str(e):
+                # Batches have no limit of 4 GiB in one column, and keep rows
+                # that are longer or shorter than the header as they are.
+                if "RaggedRows" not in str(e) and (columns is None or "ColumnTooLarge" not in str(e)):
                     raise
         result = []
         while True:

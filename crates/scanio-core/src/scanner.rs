@@ -29,6 +29,13 @@ impl Default for ScannerOptions {
     }
 }
 
+/// Whether text follows a carriage return outside quotes. Then the lines of the
+/// file end with that alone, and all of them would be one header.
+fn has_lone_cr(header: &[u8]) -> bool {
+    let end = header.iter().rposition(|&c| c != b'\r').map_or(0, |i| i + 1);
+    memchr::memchr_iter(b'\r', &header[..end]).any(|i| memchr::memchr_iter(b'"', &header[..i]).count() % 2 == 0)
+}
+
 /// Reads one row at a time. The first line is the header.
 pub struct Scanner {
     reader: ChunkReader,
@@ -53,6 +60,9 @@ impl Scanner {
         let record = reader.next_line(&options.limits)?.ok_or(Error::EmptyFile)?;
         let mut fields = Fields::default();
         let line = reader.get(record);
+        if has_lone_cr(line) {
+            return Err(Error::UnsupportedLineEnding);
+        }
         fields.split(line, options.delimiter, &options.limits, None)?;
         let header = fields.row(line).iter().map(copy).collect::<Result<_>>()?;
         Ok(Scanner { reader, options, header, fields, record, failed: None })

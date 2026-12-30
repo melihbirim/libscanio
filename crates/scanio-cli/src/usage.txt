@@ -2,6 +2,7 @@ usage: scanio <file> [options]
 
   --where <clause>    "col OP val [AND col OP val ...]" or "col IN (a, b)"
                       OP is one of = != > >= < <=
+                      write values without quotes; there is no OR
   --columns <a,b,c>   only these columns, in this order
   --limit <n>         stop after n matching rows
   --count             print just the number of matching rows

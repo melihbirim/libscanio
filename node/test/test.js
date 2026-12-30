@@ -682,6 +682,15 @@ async function main() {
   check('sums over the largest number by group', Object.values(L.groupBy(typed, 'k', 'a')).map((g) => [g.sum, g.avg]), [[Infinity, Infinity], [-Infinity, -Infinity]]);
   check('a byte order mark is not part of a name', L.schema(typed), ['k', 'a']);
   fs.unlinkSync(typed);
+  const noRows = path.join(os.tmpdir(), `libscanio_test_empty_${process.pid}.json`);
+  fs.writeFileSync(noRows, '[]');
+  check('an empty array', [L.schema(noRows), L.scanArray(noRows, {where: 'a = 1'}), L.count(noRows)], [[], [], 0]);
+  for (const where of ['a == 1', 'a = "1"', 'a <> 1', 'a = 1 OR a = 2']) {
+    let got = 'no error';
+    try { L.count(noRows, where); } catch (e) { got = e.message; }
+    check(`where ${where}`, got, 'InvalidWhere');
+  }
+  fs.unlinkSync(noRows);
 
   console.log(`\n${passed}/${total} Node binding tests passed`);
   process.exit(passed === total ? 0 : 1);

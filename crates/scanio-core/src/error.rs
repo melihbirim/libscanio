@@ -22,6 +22,12 @@ macro_rules! errors {
 errors! {
     // Input data
     EmptyFile,
+    // A pipe or a device. Input is read more than once.
+    NotAFile,
+    // Lines that end with a carriage return alone.
+    UnsupportedLineEnding,
+    // Only between the engine and the Python package.
+    RaggedRows,
     UnterminatedQuote,
     RecordTooLarge,
     TooManyFields,

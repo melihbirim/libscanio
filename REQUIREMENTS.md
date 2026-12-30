@@ -58,7 +58,7 @@ Correctness first, then speed.
 - When a JSON record has the same key twice, `scan_array` and a filtered `count` see both values, as `scan` does.
 - In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
-- A JSON array that is cut off in the middle of a record is an error everywhere, and text after its closing `]` is ignored everywhere. Zig did so only in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
+- A JSON array that is cut off in the middle of a record is an error everywhere, and so is one that is cut off between two records or has something other than objects in it. Text after its closing `]` is ignored everywhere. Zig did so only in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
 - A CSV quote that does not end is an error everywhere but in a plain `count`, also behind the last column that is needed. Zig did not look there.
 - In Node.js, an argument of the wrong type is a `TypeError`. Zig treated it as empty, 0 or missing, so `limit: '10'` returned no rows.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
@@ -71,6 +71,10 @@ Correctness first, then speed.
 - After the closing `]` of a JSON array nothing is read. In Zig a second batch could return what follows it.
 - A JSON array may start after any amount of white space. In Zig some functions looked at the first 256 bytes only, and then failed or counted lines.
 - A sum too large for a number is `Infinity` in Node.js, as `inf` in Python. With Zig it was a `SyntaxError`.
+- `[]` is a table without rows. Zig failed with `EmptyFile`.
+- In a `where`, `==`, `<>`, quoted values and `OR` are errors. Taken literally, as in Zig, they matched nothing or too much. `a IN(1,2)` and `a =` work in every client.
+- In Python, `scan_array` keeps CSV rows that are longer or shorter than the header as they are, like `scan`, Node.js and the CLI. Without a limit it cut and filled them.
+- A pipe is a `NotAFile` error, and a CSV file with old Mac line ends is an `UnsupportedLineEnding` error. Zig said `EmptyFile` and found no rows.
 - Running out of memory is an `OutOfMemory` error, as in Zig, wherever the size depends on the data. A small allocation that fails still ends the process, and so does Linux itself when it has promised more memory than there is.
 
 ## Open questions

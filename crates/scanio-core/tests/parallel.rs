@@ -151,6 +151,78 @@ fn what_stands_around_the_rows() {
     assert_eq!(parallel::count_rows(&only_a_mark, 1), Err(Error::EmptyFile));
 }
 
+/// Every function, with every number of threads, gives `want` rows or this error.
+fn everywhere(suffix: &str, text: &str, extra: &str, want: Result<usize, Error>) {
+    let file = TempFile::new(suffix, text);
+    let start = &text[..text.len().min(40)];
+    let options = || match suffix {
+        ".csv" => QueryOptions { predicates: vec![Predicate::new(0, Op::Neq, "zz")], ..Default::default() },
+        // The column is only in this list if the first record lacks it.
+        _ if !extra.is_empty() => QueryOptions { extra_columns: vec![extra.into()], ..Default::default() },
+        _ => QueryOptions { predicates: vec![Predicate::new(0, Op::Neq, "zz")], ..Default::default() },
+    };
+    let scan = |mut q: Query| {
+        let mut n = 0;
+        while q.advance()? {
+            n += 1;
+        }
+        Ok(n)
+    };
+    assert_eq!(Query::open(&file, options()).and_then(scan), want, "{start}");
+    assert_eq!(Query::open(&file, QueryOptions::default()).and_then(|mut q| q.count()), want, "{start}");
+    for threads in THREADS {
+        assert_eq!(parallel::count_rows(&file, threads), want, "{start}");
+        assert_eq!(parallel::count_rows_where(&file, &options(), threads), want, "{start}");
+        assert_eq!(parallel::scan_columns(&file, &options(), threads).map(|c| c.n_rows), want, "{start}");
+        assert_eq!(parallel::aggregate(&file, &options(), 0, threads).err(), want.err(), "{start}");
+        assert_eq!(parallel::order_by(&file, &options(), 0, false, threads).map(|r| r.len()), want, "{start}");
+    }
+}
+
+#[test]
+fn a_json_array_must_end_and_have_only_objects() {
+    let many = "{\"a\":1},".repeat(100_000);
+    for (text, want) in [
+        ("[{\"a\":1},{\"a\":2}]".to_string(), Ok(2)),
+        ("[{\"a\":1} , \n{\"a\":2},]".into(), Ok(2)),
+        (format!("[{many}{{\"a\":1}}]"), Ok(100_001)),
+        ("[{\"a\":1},{\"a\":2}".into(), Err(Error::InvalidJson)),
+        ("[{\"a\":1},{\"a\":2},\n".into(), Err(Error::InvalidJson)),
+        (format!("[{many}"), Err(Error::InvalidJson)),
+        (format!("[{many}{{\"a\":1}}"), Err(Error::InvalidJson)),
+        ("[{\"a\":1}, \"a\":2}]".into(), Err(Error::InvalidJson)),
+        (format!("[{many}\"a\":2}},{many}{{\"a\":1}}]"), Err(Error::InvalidJson)),
+        ("[1,2]".into(), Err(Error::InvalidJson)),
+        ("[".into(), Err(Error::InvalidJson)),
+    ] {
+        everywhere(".json", &text, "", want);
+    }
+}
+
+#[test]
+fn an_empty_json_array_has_no_rows() {
+    for text in ["[]", " \n[ \n] \n"] {
+        everywhere(".json", text, "a", Ok(0));
+        assert!(Query::from_bytes(text, scanio_core::Format::Ndjson, QueryOptions::default()).unwrap().header().is_empty());
+    }
+}
+
+#[test]
+fn lines_that_end_with_a_carriage_return_alone() {
+    for text in ["a,b\r1,2\r", "a\r1", "\"a\rx\",b\r1,2", "a\r1\r2\n"] {
+        everywhere(".csv", text, "", Err(Error::UnsupportedLineEnding));
+    }
+    everywhere(".csv", "\"a\rx\",b\r\n1,2\r\n", "", Ok(1));
+    everywhere(".csv", "a\r\r\n1\r\r\n", "", Ok(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_is_not_a_file() {
+    assert_eq!(Query::open("/dev/null", QueryOptions::default()).err(), Some(Error::NotAFile));
+    assert_eq!(parallel::count_rows("/dev/null", 1), Err(Error::NotAFile));
+}
+
 #[test]
 fn blank_and_broken_json_lines_are_the_same_everywhere() {
     let big = "{\"a\":1}\n".repeat(50_000);
