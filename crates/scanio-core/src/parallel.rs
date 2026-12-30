@@ -20,11 +20,10 @@ use crate::error::{Error, Result};
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::memory::{append, push, reserve, with_room, zeroed};
-use crate::ndjson::starts_an_array;
 use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
-use crate::reader::{is_blank, without_cr, Blank, LineCount, ObjectScan};
+use crate::reader::{first_text, is_blank, without_cr, Blank, LineCount, ObjectScan, BOM};
 use crate::row::{OwnedRow, Row};
 use crate::validate::{CheckOptions, Checked, Checker};
 
@@ -47,6 +46,8 @@ struct Range {
 /// An open file read at explicit positions, so threads can share it.
 struct SharedFile {
     file: File,
+    /// After a byte order mark.
+    start: u64,
     size: u64,
 }
 
@@ -57,7 +58,12 @@ impl SharedFile {
         if size == 0 {
             return Err(Error::EmptyFile);
         }
-        Ok(SharedFile { file, size })
+        let mut shared = SharedFile { file, start: 0, size };
+        let mut head = [0; BOM.len()];
+        if shared.read_at(&mut head, 0)? == BOM.len() && head == BOM {
+            shared.start = BOM.len() as u64;
+        }
+        Ok(shared)
     }
 
     fn read_at(&self, buf: &mut [u8], pos: u64) -> Result<usize> {
@@ -72,14 +78,6 @@ impl SharedFile {
                 Err(e) => return Err(e.into()),
             }
         }
-    }
-
-    /// Up to `len` bytes from the start of the file.
-    fn head(&self, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0; len.min(self.size) as usize];
-        let n = self.read_at(&mut buf, 0)?;
-        buf.truncate(n);
-        Ok(buf)
     }
 
     /// Calls `f` with consecutive pieces of `range`.
@@ -163,7 +161,7 @@ impl SharedFile {
     /// where the array ends.
     fn for_each_object_end(&self, mut f: impl FnMut(u64)) -> Result<u64> {
         let mut scan = ObjectScan::default();
-        let mut base = 0u64;
+        let mut base = self.start;
         let mut array_end = None;
         self.for_each_chunk(self.whole(), |chunk| {
             let mut pos = 0;
@@ -188,7 +186,7 @@ impl SharedFile {
     }
 
     fn whole(&self) -> Range {
-        Range { start: 0, end: self.size }
+        Range { start: self.start, end: self.size }
     }
 
     /// The start of the first line that begins after `pos`.
@@ -228,7 +226,7 @@ impl SharedFile {
         }
         let step = self.size / n as u64;
         let mut ranges = with_room(n)?;
-        let mut from = 0;
+        let mut from = self.start;
         let array_end = self.for_each_object_end(|end| {
             if end >= from + step && ranges.len() + 1 < n {
                 ranges.push(Range { start: from, end });
@@ -242,7 +240,19 @@ impl SharedFile {
     /// The file name decides that it is JSON, as in [`Query::open`]. A CSV file may
     /// well start with a bracket.
     fn is_json_array(&self, format: Format) -> Result<bool> {
-        Ok(format == Format::Ndjson && starts_an_array(&self.head(256)?))
+        let mut buf = [0; 256];
+        let mut pos = self.start;
+        while format == Format::Ndjson {
+            let n = self.read_at(&mut buf, pos)?;
+            if let Some(i) = first_text(&buf[..n]) {
+                return Ok(buf[i] == b'[');
+            }
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+        }
+        Ok(false)
     }
 }
 
@@ -294,7 +304,7 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
         return Ok(n);
     }
     let format = Format::of(path);
-    let ranges = file.split_lines(0, thread_count(threads, file.size))?;
+    let ranges = file.split_lines(file.start, thread_count(threads, file.size))?;
     let lines = sum(run(ranges, |range| {
         let mut lines = LineCount::new(if format == Format::Csv { Blank::Count } else { Blank::Skip });
         file.for_each_chunk(range, |chunk| {
@@ -365,7 +375,7 @@ impl<'a> Table<'a> {
     fn ranges(&self, n: usize) -> Result<Vec<Range>> {
         match self.layout {
             Layout::Csv(start) => self.file.split_lines(start, n),
-            Layout::JsonLines(_) => self.file.split_lines(0, n),
+            Layout::JsonLines(_) => self.file.split_lines(self.file.start, n),
             Layout::JsonArray(_) => self.file.split_objects(n),
         }
     }

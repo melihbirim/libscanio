@@ -1,7 +1,7 @@
 //! Chunked reading, one record at a time, in constant memory.
 
 use std::fs::File;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Seek};
 use std::path::Path;
 
 use memchr::memchr;
@@ -11,6 +11,10 @@ use crate::limits::InputLimits;
 use crate::memory::{append, zeroed};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Some programs, such as Excel, put this in front of UTF-8 text. It is not part
+/// of the first column's name.
+pub(crate) const BOM: &[u8] = b"\xef\xbb\xbf";
 
 enum Input {
     File(File),
@@ -92,9 +96,14 @@ impl ChunkReader {
         if chunk_size == 0 {
             return Err(Error::InvalidChunkSize);
         }
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         if file.metadata()?.len() == 0 {
             return Err(Error::EmptyFile);
+        }
+        let mut start = Vec::with_capacity(BOM.len());
+        Read::by_ref(&mut file).take(BOM.len() as u64).read_to_end(&mut start)?;
+        if start != BOM {
+            file.rewind()?;
         }
         Self::new(Input::File(file), chunk_size)
     }
@@ -106,7 +115,10 @@ impl ChunkReader {
         if bytes.is_empty() {
             return Err(Error::EmptyFile);
         }
-        Self::new(Input::Bytes(Cursor::new(bytes)), chunk_size)
+        let start = if bytes.starts_with(BOM) { BOM.len() } else { 0 };
+        let mut bytes = Cursor::new(bytes);
+        bytes.set_position(start as u64);
+        Self::new(Input::Bytes(bytes), chunk_size)
     }
 
     fn new(input: Input, chunk_size: usize) -> Result<ChunkReader> {
@@ -131,8 +143,20 @@ impl ChunkReader {
         Ok(())
     }
 
+    /// Skips white space. Whether a `[` comes next.
+    pub(crate) fn starts_an_array(&mut self) -> Result<bool> {
+        while !self.eof {
+            if let Some(i) = first_text(self.pending()) {
+                self.pos += i;
+                return Ok(self.chunk[self.pos] == b'[');
+            }
+            self.fill()?;
+        }
+        Ok(false)
+    }
+
     /// What has been read but not consumed.
-    pub(crate) fn pending(&self) -> &[u8] {
+    fn pending(&self) -> &[u8] {
         &self.chunk[self.pos..self.len]
     }
 
@@ -185,7 +209,9 @@ impl ChunkReader {
                 match memchr::memchr2(b'{', b']', self.pending()) {
                     None => self.pos = self.len,
                     Some(i) if self.chunk[start + i] == b']' => {
-                        self.pos += i + 1;
+                        // What follows is not read, now or by a later call.
+                        self.pos = self.len;
+                        self.eof = true;
                         return Ok(None);
                     }
                     Some(i) => {
@@ -233,6 +259,11 @@ impl ChunkReader {
         }
         Ok(lines.total())
     }
+}
+
+/// Where the first byte that is not white space is.
+pub(crate) fn first_text(data: &[u8]) -> Option<usize> {
+    data.iter().position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
 /// Whether lines with nothing but white space count.

@@ -198,7 +198,7 @@ fn counts() {
 
 #[test]
 fn formats_by_file_name() {
-    for (name, want) in [("a.csv", Csv), ("a.ndjson", Ndjson), ("a.jsonl", Ndjson), ("a.json", Ndjson), ("a", Csv), ("json", Csv)] {
+    for (name, want) in [("a.csv", Csv), ("a.ndjson", Ndjson), ("a.jsonl", Ndjson), ("a.json", Ndjson), ("A.JSON", Ndjson), ("a.NdJson", Ndjson), ("a", Csv), ("json", Csv)] {
         assert_eq!(Format::of(name.as_ref()), want, "{name}");
     }
     let file = TempFile::new(".txt", "{\"a\":1}\n");

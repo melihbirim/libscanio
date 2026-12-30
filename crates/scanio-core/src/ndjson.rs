@@ -55,8 +55,7 @@ impl NdjsonScanner {
 
     fn start(mut reader: ChunkReader, options: NdjsonOptions) -> Result<NdjsonScanner> {
         let limits = options.limits;
-        reader.fill()?;
-        let is_array = starts_an_array(reader.pending());
+        let is_array = reader.starts_an_array()?;
         let first = next_record(&mut reader, is_array, &limits)?.ok_or(Error::EmptyFile)?;
         let first = reader.get(first);
         limits.check_json_fields(first)?;
@@ -175,9 +174,4 @@ fn next_record(reader: &mut ChunkReader, is_array: bool, limits: &InputLimits) -
             line => return Ok(line),
         }
     }
-}
-
-/// Whether the first byte that is not white space opens an array.
-pub(crate) fn starts_an_array(data: &[u8]) -> bool {
-    data.iter().find(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r')) == Some(&b'[')
 }

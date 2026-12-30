@@ -107,10 +107,12 @@ pub enum Format {
 }
 
 impl Format {
-    /// By file name: `.ndjson`, `.jsonl` and `.json` are JSON, the rest is CSV.
+    /// By file name: `.ndjson`, `.jsonl` and `.json` are JSON, in upper case too.
+    /// The rest is CSV.
     pub fn of(path: &Path) -> Format {
         let name = path.as_os_str().as_encoded_bytes();
-        if [&b".ndjson"[..], b".jsonl", b".json"].iter().any(|s| name.ends_with(s)) {
+        let ends_with = |s: &&[u8]| name.len() >= s.len() && name[name.len() - s.len()..].eq_ignore_ascii_case(s);
+        if [&b".ndjson"[..], b".jsonl", b".json"].iter().any(ends_with) {
             Format::Ndjson
         } else {
             Format::Csv

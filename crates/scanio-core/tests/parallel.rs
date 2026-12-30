@@ -108,6 +108,49 @@ fn small_files() {
     }
 }
 
+/// A byte order mark, white space before an array and text after it are not data.
+#[test]
+fn what_stands_around_the_rows() {
+    let space = " \n".repeat(300_000);
+    let after = format!("[{}{{\"a\":3}}]{{\"a\":9}} {{\"a\"", "{\"a\":3},".repeat(99_999));
+    for (suffix, text, want) in [
+        (".csv", "\u{feff}a\n3\n3\n".to_string(), 2),
+        (".csv", "\u{feff}\"a\"\r\n3\r\n".into(), 1),
+        (".csv", format!("\u{feff}a\n{}", "3\n".repeat(200_000)), 200_000),
+        (".ndjson", "\u{feff}{\"a\":3}\n{\"a\":3}\n".into(), 2),
+        (".ndjson", "\u{feff}\n\n{\"a\":3}\n".into(), 1),
+        (".json", "\u{feff}[{\"a\":3},\n{\"a\":3}]\n".into(), 2),
+        (".json", format!("{space}[{{\"a\":3}},\n{{\"a\":3}}, {{\"a\":3}}]"), 3),
+        (".ndjson", format!("{space}{{\"a\":3}}\n{{\"a\":3}}"), 2),
+        (".json", format!("\u{feff}{after}"), 100_000),
+        (".json", after, 100_000),
+    ] {
+        let file = TempFile::new(suffix, &text);
+        let start = &text[..text.len().min(20)];
+        let three = [Predicate::new(0, Op::Eq, "3")];
+        for chunk_size in [1, 7, 1 << 20] {
+            if chunk_size < 100 && text.len() > 100 {
+                continue;
+            }
+            let options = || QueryOptions { chunk_size: Some(chunk_size), ..filter(&three, false) };
+            let mut q = Query::open(&file, options()).unwrap();
+            assert_eq!(q.header(), [b"a".to_vec()], "{start:?}");
+            assert_eq!(q.count(), Ok(want), "{start:?}");
+            // The end stays the end.
+            assert_eq!((q.advance(), q.advance()), (Ok(false), Ok(false)), "{start:?}");
+            let format = scanio_core::Format::of(file.as_ref());
+            assert_eq!(Query::from_bytes(text.as_str(), format, options()).unwrap().count(), Ok(want), "{start:?}");
+        }
+        for threads in THREADS {
+            assert_eq!(parallel::count_rows(&file, threads), Ok(want), "{start:?}");
+            assert_eq!(parallel::count_rows_where(&file, &filter(&three, false), threads), Ok(want), "{start:?}");
+        }
+    }
+    let only_a_mark = TempFile::new(".csv", "\u{feff}");
+    assert_eq!(Query::open(&only_a_mark, QueryOptions::default()).err(), Some(Error::EmptyFile));
+    assert_eq!(parallel::count_rows(&only_a_mark, 1), Err(Error::EmptyFile));
+}
+
 #[test]
 fn blank_and_broken_json_lines_are_the_same_everywhere() {
     let big = "{\"a\":1}\n".repeat(50_000);
