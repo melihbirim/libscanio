@@ -3,7 +3,7 @@
 Scan and filter structured data without loading it. Your family's RAM-friendly data scanner.
 Written in Rust; used from Python, Node.js, C and the command line.
 
-**[Try it in your browser](https://libscanio.pages.dev)**: the `scanio` command on your own files, without
+**[Try it in your browser](https://libscanio.birim.one)**: the `scanio` command on your own files, without
 installing anything. Nothing is uploaded.
 
 ## Problem
