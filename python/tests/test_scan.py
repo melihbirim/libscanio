@@ -817,9 +817,22 @@ with tempfile.TemporaryDirectory() as td:
     check('upper case extension and byte order mark', (libscanio.schema(path), libscanio.count(path, where='b = 3')), (['a'], 1))
     path = os.path.join(td, 'x.json')
     with open(path, 'w') as f:
-        f.write('[{"a":1},{"a":2}] {"a":3}')
-    check('nothing after the array, in batches', [list(libscanio.scan_batches(path, batch_size=n)) for n in (1, 2, 3)],
+        f.write('[{"a":1},{"a":2}] \n')
+    check('a list in batches', [list(libscanio.scan_batches(path, batch_size=n)) for n in (1, 2, 3)],
           [[[{'a': '1'}], [{'a': '2'}]]] + [[[{'a': '1'}, {'a': '2'}]]] * 2)
+    # A mistake is an error for every function, also behind what it needs.
+    for text in ('[{"a":1},{"a":2}] {"a":3}', '[{"a":1},{"a":2},]', '[{"a":1},{"a":2,"c" 3}]', '[{"a":1},{"a":2,"c":oops}]'):
+        with open(path, 'w') as f:
+            f.write(text)
+        for name, call in {
+            'scan': lambda: list(libscanio.scan(path, columns=['a'])), 'scan_array': lambda: libscanio.scan_array(path, columns=['a']),
+            'scan_batches': lambda: list(libscanio.scan_batches(path, columns=['a'])), 'count': lambda: libscanio.count(path, where='a > 0'),
+            'aggregate': lambda: libscanio.aggregate(path, 'a'), 'validate': lambda: libscanio.validate(path, {}),
+        }.items():
+            check_raises(f'{name} of {text}', call)
+    with open(path, 'w') as f:
+        json.dump([{'a': float('nan')}, {'a': float('-inf')}], f)
+    check('NaN from Python', libscanio.scan_array(path), [('NaN',), ('-Infinity',)])
 
     path = os.path.join(td, 'ragged.csv')
     with open(path, 'w') as f:

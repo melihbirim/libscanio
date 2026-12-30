@@ -24,7 +24,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 
 After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
 
-Later, if someone needs it: a strict mode that checks every JSON record completely ([issue 11](https://github.com/melihbirim/libscanio/issues/11)), Parquet, one row per list element, `tags[0]`.
+Later, if someone needs it: Parquet, one row per list element, `tags[0]`.
 
 ## The command line
 
@@ -72,8 +72,8 @@ Correctness first, then speed.
 - The Node.js addon uses `napi-rs`.
 - Few dependencies: `memchr` and `ryu` in the core, `napi` in the Node.js addon, `terminal_size` in the command.
 - `unsafe` only at the C boundary.
-- `scan`, `scan_array` and `aggregate` do not notice a mistake such as `{"a":1,"c" 3}` in a JSON record behind the last column they need, unless the record does not end. A filtered `count`, `group_by`, `topk` and validation do. Kept: checking it everywhere doubles the time of `aggregate` and `scan_array` on NDJSON (1M rows, 4 cores: 0.2 s to 0.4 s).
-- JSON values without quotes are kept as text and not checked: `oops`, `01`, `1 2`, a missing value and a comma before `}` are accepted everywhere. Kept for 1.0, like the point above.
+- Every JSON record is checked to its end, whatever a query needs of it, and so are the commas between the objects of a list and what follows the list ([issue 11](https://github.com/melihbirim/libscanio/issues/11)). Correctness comes first, and DuckDB does it too. Only a plain `count` of lines does not read them. There is no option to turn it off. On 1M NDJSON rows (1.4 GB, 4 cores) it costs 5–22% on most queries, 59% where one thread writes few columns of a few rows.
+- `NaN`, `Infinity` and `-Infinity` are accepted, although they are not JSON: Python writes them by default, and refusing them would refuse many real files.
 
 ## Known differences from the Zig version
 
@@ -84,13 +84,14 @@ Correctness first, then speed.
 - `scanio_parallel_collect_columnar` counts the header's columns with the delimiter it was given. Zig always used `,`.
 - `scanio_last_error` is kept per thread. Zig kept one for the whole process.
 - JSON `null` is always an empty value. Zig returned the text `null` when the keys came in header order, so a filter could find rows that its count missed.
-- A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects nested more than 1024 deep are rejected.
+- A JSON object can have any number of fields. Zig rejected 4096 or more structural characters. Objects and lists nested more than 1024 deep are rejected.
 - Nested JSON objects are columns such as `user.id`, and lists are columns with their JSON text. Zig failed with `NestedValueNotSupported`.
 - A string that ends in a backslash inside a JSON list (`["C:\\"]`) is valid. Zig rejected the record.
 - When a JSON record has the same key twice, `scan_array` and a filtered `count` see both values, as `scan` does.
 - In Python, a column in a `where` can have any name without an operator in it, as in Node.js and the CLI. Before, only letters, digits and `_`.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
-- A JSON array that is cut off in the middle of a record is an error everywhere, and so is one that is cut off between two records or has something other than objects in it. Text after its closing `]` is ignored everywhere. Zig did so only in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
+- A JSON array that is cut off in the middle of a record is an error everywhere, and so is one that is cut off between two records or has something other than objects in it. Text after its closing `]` is an error too, and so is a comma that is missing or too many. Zig ignored the text in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
+- Every mistake in a JSON record is an error, also in a column that the query does not need: `{"a":1,}`, `{"a":oops}`, `{"a":01}`. Zig accepted these. `NaN` and `Infinity` are still accepted.
 - A CSV quote that does not end is an error everywhere but in a plain `count`, also behind the last column that is needed. Zig did not look there.
 - In Node.js, an argument of the wrong type is a `TypeError`. Zig treated it as empty, 0 or missing, so `limit: '10'` returned no rows.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
@@ -100,7 +101,6 @@ Correctness first, then speed.
 - `GROUP BY` on a whole CSV file uses memory for its groups only. Zig kept 16 bytes per row until the end.
 - A UTF-8 byte order mark at the start of a file is skipped. Zig made it part of the first CSV column's name and failed on a JSON array.
 - `.JSON`, `.NDJSON` and `.JSONL` are JSON in upper case too. Zig read them as CSV.
-- After the closing `]` of a JSON array nothing is read. In Zig a second batch could return what follows it.
 - A JSON array may start after any amount of white space. In Zig some functions looked at the first 256 bytes only, and then failed or counted lines.
 - A sum too large for a number is `Infinity` in Node.js, as `inf` in Python. With Zig it was a `SyntaxError`.
 - `[]` is a table without rows. Zig failed with `EmptyFile`.

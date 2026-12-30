@@ -3,9 +3,9 @@
 //! [`JsonFields::read_in_order`] handles the common record, whose keys come in
 //! header order without escapes. [`JsonFields::read_any`] handles everything else.
 //!
-//! Members of nested objects are fields of their own, see [`JsonHeader`]. The
-//! reader is lenient on purpose: numbers are kept as text, unknown keys are
-//! ignored, and text after the closing brace is not looked at.
+//! Members of nested objects are fields of their own, see [`JsonHeader`]. Numbers
+//! are kept as text and unknown keys are ignored. Every record is checked to its
+//! end by [`crate::syntax`], so the functions here only read valid ones.
 
 use std::collections::HashMap;
 
@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::memory::reserve;
 use crate::number::parse_unsigned;
 use crate::row::{Row, Span};
+use crate::syntax::{self, is_object};
 
 /// How deep objects may stand inside each other.
 pub(crate) const MAX_DEPTH: usize = 1024;
@@ -80,6 +81,9 @@ pub(crate) struct JsonHeader {
 
 impl JsonHeader {
     pub(crate) fn from_object(line: &[u8]) -> Result<JsonHeader> {
+        if !is_object(line) {
+            return Err(Error::InvalidJson);
+        }
         Self::parse(line).map_err(invalid)
     }
 
@@ -146,7 +150,7 @@ impl HeaderBuilder {
             decode_string(&line[start..end], &mut key)?;
             let outer = prefix.len();
             prefix.extend_from_slice(&key);
-            let (value, after) = read_value(line, colon, depth, &mut Vec::new())?;
+            let (value, after) = read_value(line, colon, &mut Vec::new())?;
             pos = after;
             let mut child = None;
             if let Value::Object(at) = value {
@@ -220,6 +224,9 @@ impl JsonFields {
         self.spans.clear();
         reserve(&mut self.spans, header.names.len())?;
         if !self.read_in_order(line, header, known) {
+            if !is_object(line) {
+                return Err(Error::InvalidJson);
+            }
             self.read_any(line, header, known).map_err(invalid)?;
         }
         if want > known {
@@ -250,7 +257,7 @@ impl JsonFields {
             };
             let key = read_string(line, start, end, &mut self.decoded)?;
             let rest = name.strip_prefix(Row::new(line, &self.decoded, &[]).resolve(key));
-            let (value, after) = read_value(line, colon, depth, &mut self.decoded)?;
+            let (value, after) = read_value(line, colon, &mut self.decoded)?;
             pos = after;
             let span = match value {
                 Value::Text(span) => span,
@@ -287,10 +294,15 @@ impl JsonFields {
             }
             p
         };
-        // From before a key to its value.
+        // From before a key, or the comma in front of it, to its value.
         let find_value = |mut pos: usize, key: &[u8]| {
-            while matches!(line.get(pos), Some(b' ' | b',')) {
-                pos += 1;
+            let is_first = line[pos - 1] == b'{';
+            pos = skip_spaces(pos);
+            if !is_first {
+                if *line.get(pos)? != b',' {
+                    return None;
+                }
+                pos = skip_spaces(pos + 1);
             }
             let rest = line.get(pos..)?.strip_prefix(b"\"")?.strip_prefix(key)?;
             if rest.first() != Some(&b'"') {
@@ -299,7 +311,11 @@ impl JsonFields {
             pos = skip_spaces(pos + key.len() + 2);
             (*line.get(pos)? == b':').then(|| skip_spaces(pos + 1))
         };
-        let mut pos = memchr(b'{', line)? + 1;
+        let mut pos = skip_spaces(0);
+        if *line.get(pos)? != b'{' {
+            return None;
+        }
+        pos += 1;
         let mut depth = 1;
         for step in steps {
             for _ in 0..step.closes {
@@ -321,24 +337,22 @@ impl JsonFields {
             match *line.get(pos)? {
                 b'"' => {
                     let start = pos + 1;
-                    let end = plain_string_end(line, start)?;
+                    let (end, escapes) = syntax::string_end(line, start)?;
+                    if escapes {
+                        return None;
+                    }
                     self.spans.push(Span::line(start, end));
                     pos = end + 1;
                 }
                 b'[' => {
-                    let end = list_end(line, pos, depth).ok()?;
+                    let end = syntax::value_end(line, pos, depth)?;
                     self.spans.push(Span::line(pos, end));
                     pos = end;
                 }
                 b'{' => return None,
                 _ => {
                     let start = pos;
-                    while !matches!(line.get(pos), None | Some(b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)) {
-                        pos += 1;
-                    }
-                    if pos == start {
-                        return None;
-                    }
+                    pos = syntax::literal_end(line, start)?;
                     let null = line[start..pos] == *b"null";
                     self.spans.push(if null { Span::EMPTY } else { Span::line(start, pos) });
                 }
@@ -349,19 +363,18 @@ impl JsonFields {
                 pos += 1;
             }
             match line.get(pos)? {
-                b'}' if depth == 1 => return Some(End::Record),
+                b'}' if depth == 1 => return (syntax::skip_space(line, pos + 1) == line.len()).then_some(End::Record),
                 b'}' => {
                     depth -= 1;
                     pos += 1;
                 }
-                // The rest is not looked at, but it must at least end.
-                b',' => return (trim(line, b" \t\r\n").last() == Some(&b'}')).then_some(End::Column),
+                b',' => return syntax::ends_objects(line, pos, depth).then_some(End::Column),
                 _ => return None,
             }
         }
     }
 
-    /// Reads any record. A value without a column is checked and left out.
+    /// Reads any record. A value without a column is left out.
     fn read_any(&mut self, line: &[u8], header: &JsonHeader, want: usize) -> Result<()> {
         self.decoded.clear();
         self.spans.clear();
@@ -384,7 +397,7 @@ impl JsonFields {
             };
             let key = read_string(line, start, end, &mut self.decoded)?;
             let child = node.and_then(|n| n.find(i, Row::new(line, &self.decoded, &[]).resolve(key)));
-            let (value, after) = read_value(line, colon, depth, &mut self.decoded)?;
+            let (value, after) = read_value(line, colon, &mut self.decoded)?;
             pos = after;
             let span = match value {
                 Value::Text(span) => span,
@@ -410,34 +423,13 @@ impl JsonFields {
 #[derive(PartialEq)]
 enum End {
     Record,
-    /// Another member, which was not looked at.
+    /// Another member. It was checked, but not read.
     Column,
 }
 
-/// Checks a record as strictly as reading all of its columns does.
-pub(crate) fn check_object(line: &[u8]) -> Result<()> {
-    skip_object(line, object_start(line)?, 1).map(|_| ())
-}
-
-/// Checks the object at `open`. Returns the position after it.
+/// The position after the object at `open`.
 pub(crate) fn skip_object(line: &[u8], open: usize, depth: usize) -> Result<usize> {
     JsonFields::default().object(line, open, depth, None)
-}
-
-/// The end of a string that has no escapes. `None` if it has one.
-#[inline]
-fn plain_string_end(line: &[u8], start: usize) -> Option<usize> {
-    for (i, &c) in line[start..].iter().take(16).enumerate() {
-        if c == b'"' {
-            return Some(start + i);
-        }
-        if c == b'\\' {
-            return None;
-        }
-    }
-    let from = (start + 16).min(line.len());
-    let end = from + memchr2(b'"', b'\\', &line[from..])?;
-    (line[end] == b'"').then_some(end)
 }
 
 pub(crate) fn object_start(line: &[u8]) -> Result<usize> {
@@ -477,7 +469,7 @@ pub(crate) enum Value {
 }
 
 /// The value after `colon`, and the position after it.
-pub(crate) fn read_value(line: &[u8], colon: usize, depth: usize, decoded: &mut Vec<u8>) -> Result<(Value, usize)> {
+pub(crate) fn read_value(line: &[u8], colon: usize, decoded: &mut Vec<u8>) -> Result<(Value, usize)> {
     let at = next_structural(line, colon + 1).ok_or(Error::UnexpectedEnd)?;
     match line[at] {
         b'"' => {
@@ -486,7 +478,7 @@ pub(crate) fn read_value(line: &[u8], colon: usize, depth: usize, decoded: &mut 
         }
         b'{' => Ok((Value::Object(at), at)),
         b'[' => {
-            let end = list_end(line, at, depth)?;
+            let end = array_end(line, at).ok_or(Error::UnexpectedEnd)?;
             Ok((Value::Text(Span::line(at, end)), end))
         }
         b',' | b'}' => {
@@ -510,13 +502,6 @@ pub(crate) fn read_string(line: &[u8], start: usize, end: usize, decoded: &mut V
     let from = decoded.len();
     decode_string(raw, decoded)?;
     Ok(Span::alt(from, decoded.len()))
-}
-
-/// The position after the list that starts at `open`, once its elements are checked.
-fn list_end(line: &[u8], open: usize, depth: usize) -> Result<usize> {
-    let end = array_end(line, open).ok_or(Error::UnexpectedEnd)?;
-    check_array(&line[open + 1..end - 1], depth)?;
-    Ok(end)
 }
 
 #[inline]
@@ -559,34 +544,6 @@ fn array_end(line: &[u8], open: usize) -> Option<usize> {
         pos += 1;
     }
     None
-}
-
-/// Checks each element of a list. `content` is what stands between the brackets.
-fn check_array(content: &[u8], depth_outside: usize) -> Result<()> {
-    let (mut start, mut depth, mut pos) = (0, 0i64, 0);
-    while pos < content.len() {
-        match content[pos] {
-            b'"' => pos = string_end(content, pos + 1).ok_or(Error::MalformedString)?,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                check_element(trim(&content[start..pos], b" \t\r\n"), depth_outside)?;
-                start = pos + 1;
-            }
-            _ => {}
-        }
-        pos += 1;
-    }
-    check_element(trim(&content[start..], b" \t\r\n"), depth_outside)
-}
-
-fn check_element(element: &[u8], depth: usize) -> Result<()> {
-    match element {
-        [b'{', ..] => JsonFields::default().object(element, 0, depth + 1, None).map(|_| ()),
-        [b'"', raw @ .., b'"'] => decode_string(raw, &mut Vec::new()),
-        [b'"', ..] => Err(Error::MalformedString),
-        _ => Ok(()),
-    }
 }
 
 fn trim_start<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
@@ -653,6 +610,13 @@ mod tests {
         let mut f = JsonFields::default();
         f.read_any(line.as_bytes(), &h, h.names.len())?;
         Ok(texts(&f, line))
+    }
+
+    /// With the check of the whole record.
+    fn read_checked(line: &str) -> Result<Vec<String>> {
+        let h = JsonHeader::parse(AB.as_bytes())?;
+        let mut f = JsonFields::default();
+        f.read(line.as_bytes(), &h, 2).map(|()| texts(&f, line))
     }
 
     fn texts(f: &JsonFields, line: &str) -> Vec<String> {
@@ -759,11 +723,28 @@ mod tests {
 
     #[test]
     fn values_without_a_column_are_still_checked() {
-        assert_eq!(read(AB, r#"{"z":["\q"],"b":2}"#), Err(Error::InvalidEscape));
-        assert_eq!(read(AB, r#"{"z":{"y":"\q"},"b":2}"#), Err(Error::InvalidEscape));
-        assert_eq!(read(AB, r#"{"z":["]",{"x":1}],"b":2}"#).unwrap(), ["", "2"]);
-        assert_eq!(read(AB, r#"{"z":["C:\\", "x", ["\\\"", 1]],"b":2}"#).unwrap(), ["", "2"]);
-        assert_eq!(read(AB, r#"{"z":["a\\",{"y":"\q"}],"b":2}"#), Err(Error::InvalidEscape));
+        for good in [r#"{"z":["]",{"x":1}],"b":2}"#, r#"{"z":["C:\\", "x", ["\\\"", 1]],"b":2}"#] {
+            assert_eq!(read_checked(good).unwrap(), ["", "2"]);
+        }
+        for bad in [
+            r#"{"z":["\q"],"b":2}"#,
+            r#"{"z":{"y":"\q"},"b":2}"#,
+            r#"{"z":["a\\",{"y":"\q"}],"b":2}"#,
+            // Behind the last column.
+            r#"{"a":1,"b":2,"z":oops}"#,
+            r#"{"a":1,"b":2,"z" 1}"#,
+            r#"{"a":1,"b":2,}"#,
+            r#"{"a":1,"b":2} {}"#,
+            // In front of a column.
+            r#"{,"a":1,"b":2}"#,
+            r#"{"a":1,,"b":2}"#,
+            r#"{"a":1 "b":2}"#,
+            r#"x{"a":1,"b":2}"#,
+            r#"{"a":01,"b":2}"#,
+            r#"{"b":01,"a":2}"#,
+        ] {
+            assert_eq!(read_checked(bad), Err(Error::InvalidJson), "{bad}");
+        }
     }
 
     #[test]
@@ -803,7 +784,7 @@ mod tests {
 
     #[test]
     fn in_order_reads_what_the_general_reader_reads() {
-        for line in [r#"{"a":"x","b":2}"#, r#"{ "a" : 1 , "b" : "a long string value, past sixteen" }"#, r#"{"a":true,"b":"","c":[1]}"#, r#"{"a":null,"b": null }"#, r#"{"a":"null","b":nullx}"#, "{\"a\":1,\"b\":null\t}"] {
+        for line in [r#"{"a":"x","b":2}"#, r#"{ "a" : 1 , "b" : "a long string value, past sixteen" }"#, r#"{"a":true,"b":"","c":[1]}"#, r#"{"a":null,"b": null }"#, r#"{"a":"null","b":NaN}"#, "{\"a\":1,\"b\":null\t}"] {
             assert_eq!(in_order(AB, line), Some(read(AB, line).unwrap()), "{line}");
         }
     }
@@ -837,13 +818,11 @@ mod tests {
     #[test]
     fn nesting_has_a_limit() {
         let nest = |open: &str, close: &str, n: usize| format!("{{\"z\":{}1{}}}", open.repeat(n), close.repeat(n));
-        for (open, close) in [(r#"{"z":"#, "}"), (r#"[{"z":"#, "}]")] {
-            assert!(read(AB, &nest(open, close, MAX_DEPTH - 1)).is_ok());
-            assert_eq!(read(AB, &nest(open, close, MAX_DEPTH)), Err(Error::TooDeep));
+        for (open, close, levels) in [(r#"{"z":"#, "}", 1), ("[", "]", 1), (r#"[{"z":"#, "}]", 2)] {
+            assert!(read_checked(&nest(open, close, (MAX_DEPTH - 1) / levels)).is_ok());
+            assert_eq!(read_checked(&nest(open, close, MAX_DEPTH / levels)), Err(Error::InvalidJson));
             // Much deeper must fail too, not overflow the stack.
-            assert_eq!(read(AB, &nest(open, close, 20_000)), Err(Error::TooDeep));
+            assert_eq!(read_checked(&nest(open, close, 20_000)), Err(Error::InvalidJson));
         }
-        // Arrays alone do not recurse.
-        assert!(read(AB, &nest("[", "]", 100_000)).is_ok());
     }
 }

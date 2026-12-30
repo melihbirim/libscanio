@@ -25,7 +25,7 @@ use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
 use crate::reader::{
-    is_blank, next_start, open_file, without_cr, Blank, ChunkReader, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
+    is_blank, open_file, without_cr, Blank, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
 };
 use crate::row::{OwnedRow, Row};
 use crate::stats::{self, ColumnStats};
@@ -55,6 +55,8 @@ struct SharedFile {
     size: u64,
     /// For JSON.
     shape: Shape,
+    /// Where the first record starts, for JSON that is not one record on each line.
+    records: u64,
     /// Behind the `]` of the list, once a thread has found it.
     list_end: AtomicU64,
 }
@@ -62,7 +64,7 @@ struct SharedFile {
 impl SharedFile {
     fn open(path: &Path) -> Result<SharedFile> {
         let (file, size) = open_file(path)?;
-        let mut shared = SharedFile { file, start: 0, size, shape: Shape::Lines, list_end: AtomicU64::new(0) };
+        let mut shared = SharedFile { file, start: 0, size, shape: Shape::Lines, records: 0, list_end: AtomicU64::new(0) };
         let mut head = [0; BOM.len()];
         if shared.read_at(&mut head, 0)? == BOM.len() && head == BOM {
             shared.start = BOM.len() as u64;
@@ -133,6 +135,7 @@ impl SharedFile {
         let mut scan = ObjectScan::default();
         let mut ended = false;
         let mut base = range.start;
+        let mut gap = Gap::new(self.shape, range.start != self.records);
         self.for_each_chunk(range, |chunk| {
             let mut pos = 0;
             let chunk_start = base;
@@ -140,7 +143,7 @@ impl SharedFile {
             while !ended {
                 let mut start = pos;
                 if !scan.started() {
-                    let found = next_start(&chunk[pos..], self.shape).map_err(|_| Error::InvalidJson)?;
+                    let found = gap.next(&chunk[pos..]).map_err(|_| Error::InvalidJson)?;
                     let Some(i) = found else { return Ok(()) };
                     start = pos + i;
                     pos = start + 1;
@@ -175,12 +178,13 @@ impl SharedFile {
     fn for_each_object_end(&self, start: u64, mut f: impl FnMut(u64)) -> Result<u64> {
         let mut scan = ObjectScan::default();
         let mut base = start;
+        let mut gap = Gap::new(self.shape, false);
         let mut array_end = None;
         self.for_each_chunk(Range { start, end: self.size }, |chunk| {
             let mut pos = 0;
             while array_end.is_none() {
                 if !scan.started() {
-                    let found = next_start(&chunk[pos..], self.shape).map_err(|_| Error::InvalidJson)?;
+                    let found = gap.next(&chunk[pos..]).map_err(|_| Error::InvalidJson)?;
                     let Some(i) = found else { break };
                     pos += i + 1;
                     if chunk[pos - 1] == b']' {
@@ -251,13 +255,13 @@ impl SharedFile {
         Ok(ranges)
     }
 
-    /// The records of a list inside an object end with the list. What follows must
-    /// be the rest of that object.
+    /// Behind a list only the rest of the object around it may follow, if there is
+    /// one.
     fn check_after_list(&self, path: &Path, at: Option<&[u8]>) -> Result<()> {
-        match at {
-            Some(at) => ChunkReader::check_after_list(path, self.list_end.load(Ordering::Relaxed), at),
-            None => Ok(()),
+        if self.shape != Shape::List {
+            return Ok(());
         }
+        ChunkReader::check_after_list(path, self.list_end.load(Ordering::Relaxed), at)
     }
 }
 
@@ -310,7 +314,7 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
     if format == Format::Ndjson {
         let mut reader = ChunkReader::open(path, DEFAULT_CHUNK_SIZE)?;
         let (shape, start, _) = reader.find_records(options.at.as_deref(), &InputLimits::UNLIMITED)?;
-        file.shape = shape;
+        (file.shape, file.records) = (shape, start);
         if shape != Shape::Lines {
             let mut n = 0;
             file.for_each_object_end(start, |_| n += 1)?;
@@ -386,7 +390,7 @@ impl<'a> Table<'a> {
             None => Layout::Csv(file.after_next_newline(0)?),
             Some((h, Shape::Lines, _)) => Layout::JsonLines(h),
             Some((h, shape, start)) => {
-                file.shape = shape;
+                (file.shape, file.records) = (shape, start);
                 Layout::JsonObjects(h, start)
             }
         };
