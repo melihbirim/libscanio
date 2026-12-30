@@ -19,6 +19,7 @@ use crate::csv::Fields;
 use crate::error::{Error, Result};
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
+use crate::memory::{append, push, reserve, with_room, zeroed};
 use crate::ndjson::starts_an_array;
 use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
@@ -83,7 +84,7 @@ impl SharedFile {
 
     /// Calls `f` with consecutive pieces of `range`.
     fn for_each_chunk(&self, range: Range, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let mut buf = vec![0; WORKER_CHUNK.min((range.end - range.start) as usize)];
+        let mut buf = zeroed(WORKER_CHUNK.min((range.end - range.start) as usize))?;
         let mut pos = range.start;
         while pos < range.end {
             let want = (range.end - pos).min(buf.len() as u64) as usize;
@@ -108,13 +109,12 @@ impl SharedFile {
                 if partial.is_empty() {
                     f(&part[..without_cr(part)])?;
                 } else {
-                    partial.extend_from_slice(part);
+                    append(&mut partial, part)?;
                     f(&partial[..without_cr(&partial)])?;
                     partial.clear();
                 }
             }
-            partial.extend_from_slice(chunk);
-            Ok(())
+            append(&mut partial, chunk)
         })?;
         if partial.is_empty() {
             Ok(())
@@ -143,14 +143,13 @@ impl SharedFile {
                     scan.start();
                 }
                 let Some(end) = scan.find_end(&chunk[pos..]) else {
-                    partial.extend_from_slice(&chunk[start..]);
-                    return Ok(());
+                    return append(&mut partial, &chunk[start..]);
                 };
                 pos += end;
                 if partial.is_empty() {
                     f(&chunk[start..pos])?;
                 } else {
-                    partial.extend_from_slice(&chunk[start..pos]);
+                    append(&mut partial, &chunk[start..pos])?;
                     f(&partial)?;
                     partial.clear();
                 }
@@ -196,7 +195,7 @@ impl SharedFile {
     fn after_next_newline(&self, pos: u64) -> Result<u64> {
         let mut found = None;
         let mut at = pos;
-        let mut buf = vec![0; 64 * 1024];
+        let mut buf = zeroed(64 * 1024)?;
         while found.is_none() && at < self.size {
             let n = self.read_at(&mut buf, at)?;
             if n == 0 {
@@ -211,7 +210,7 @@ impl SharedFile {
     /// Cuts the lines from `start` on into at most `n` ranges.
     fn split_lines(&self, start: u64, n: usize) -> Result<Vec<Range>> {
         let step = (self.size - start) / n as u64;
-        let mut ranges = Vec::new();
+        let mut ranges = with_room(n)?;
         let mut from = start;
         while ranges.len() + 1 < n && from < self.size {
             let end = self.after_next_newline(from + step)?;
@@ -228,7 +227,7 @@ impl SharedFile {
             return Ok(vec![self.whole()]);
         }
         let step = self.size / n as u64;
-        let mut ranges = Vec::new();
+        let mut ranges = with_room(n)?;
         let mut from = 0;
         let array_end = self.for_each_object_end(|end| {
             if end >= from + step && ranges.len() + 1 < n {
@@ -503,9 +502,8 @@ pub struct Column {
 
 impl Column {
     fn push(&mut self, value: &[u8]) -> Result<()> {
-        self.data.extend_from_slice(value);
-        self.offsets.push(u32::try_from(self.data.len()).map_err(|_| Error::ColumnTooLarge)?);
-        Ok(())
+        append(&mut self.data, value)?;
+        push(&mut self.offsets, u32::try_from(self.data.len()).map_err(|_| Error::ColumnTooLarge)?)
     }
 }
 
@@ -544,7 +542,8 @@ impl Columns {
                 if u32::try_from(base + from.data.len()).is_err() {
                     return Err(Error::ColumnTooLarge);
                 }
-                to.data.extend_from_slice(&from.data);
+                append(&mut to.data, &from.data)?;
+                reserve(&mut to.offsets, from.offsets.len())?;
                 to.offsets.extend(from.offsets[1..].iter().map(|&o| base as u32 + o));
             }
         }
@@ -653,15 +652,18 @@ fn group_blocks(table: &Table<'_>, group_column: usize, agg_column: usize, threa
     let read = |_: &Groups, range| {
         table.read(range, need, Part::default(), |_, _| true, |(groups, values), row| {
             let Some(key) = row.get(group_column) else { return Ok(()) };
-            let group = groups.position(key);
+            let group = groups.position(key)?;
             if let Some(v) = row.get(agg_column).and_then(parse_numeric) {
-                values.push((u32::try_from(group).map_err(|_| Error::ColumnTooLarge)?, v));
+                push(values, (u32::try_from(group).map_err(|_| Error::ColumnTooLarge)?, v))?;
             }
             Ok(())
         })
     };
     table.read_blocks(threads, block, Groups::default(), read, |total, (groups, values)| {
-        let positions: Vec<usize> = groups.entries().iter().map(|(key, _)| total.position(key)).collect();
+        let mut positions = with_room(groups.entries().len())?;
+        for (key, _) in groups.entries() {
+            positions.push(total.position(key)?);
+        }
         for (group, v) in values {
             total.add(positions[group as usize], v);
         }
@@ -678,8 +680,10 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
     let need = Need::UpTo(options.stop_after_column);
     let read = |_: &Aggregate, range| {
         table.read(range, need, Vec::new(), |_, _| true, |values, row| {
-            values.extend(row.get(column).and_then(parse_numeric));
-            Ok(())
+            match row.get(column).and_then(parse_numeric) {
+                Some(v) => push(values, v),
+                None => Ok(()),
+            }
         })
     };
     table.read_blocks(threads, BLOCK, Aggregate::default(), read, |total, values| {
@@ -726,8 +730,8 @@ fn top_k_blocks(
         let wants = |(best, _): &(Best<()>, _), row: Row<'_>| key(row).is_some_and(|key| best.accepts(key) && total.accepts(key));
         let part = table.read(range, need, part, wants, |(best, rows), row| {
             if let Some(key) = key(row) {
-                best.insert(key, ());
-                rows.push((key, row.head(visible).to_owned_row()));
+                best.insert(key, ())?;
+                push(rows, (key, row.head(visible).to_owned_row()?))?;
             }
             Ok(())
         })?;
@@ -736,12 +740,12 @@ fn top_k_blocks(
     let best = table.read_blocks(threads, block, Best::new(k, descending), read, |best, rows| {
         for (key, row) in rows {
             if best.accepts(key) {
-                best.insert(key, row);
+                best.insert(key, row)?;
             }
         }
         Ok(true)
     })?;
-    Ok(best.into_sorted())
+    best.into_sorted()
 }
 
 /// [`crate::order_by`] for a file, with the same rows in the same order.
@@ -760,12 +764,13 @@ pub fn order_by(
     let need = Need::AllAfter(table.last_column([]));
     let parts = run(table.ranges(threads)?, |range| {
         table.read(range, need, Unsorted::default(), |_, _| true, |rows, row| {
-            rows.push(row.head(table.visible()), row.get(column), column);
-            Ok(())
+            rows.push(row.head(table.visible()), row.get(column), column)
         })
     })?;
     let mut rows = Unsorted::default();
-    all(parts)?.into_iter().for_each(|part| rows.append(part));
+    for part in all(parts)? {
+        rows.append(part)?;
+    }
     table.finish()?;
     rows.sort(column, descending, threads)
 }

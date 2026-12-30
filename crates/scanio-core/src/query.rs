@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
 use crate::json::JsonHeader;
+use crate::memory::reserve;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
 use crate::reader::DEFAULT_CHUNK_SIZE;
@@ -276,6 +277,7 @@ impl Query {
             if let Some(columns) = &self.columns {
                 let (_, _, spans) = row.parts();
                 self.projected.clear();
+                reserve(&mut self.projected, columns.len())?;
                 self.projected.extend(columns.iter().map(|&c| spans.get(c).copied().unwrap_or(Span::EMPTY)));
             }
             return Ok(true);

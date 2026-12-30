@@ -18,6 +18,7 @@ use std::ptr;
 use std::slice;
 
 use scanio_core as core;
+use scanio_core::memory;
 use scanio_core::{parallel, path_from_bytes, Error, Format, Op, Predicate, Query, QueryOptions, Row, Validator};
 
 thread_local! {
@@ -97,21 +98,23 @@ struct CRow {
 }
 
 impl CRow {
-    fn set<'a>(&mut self, fields: impl Iterator<Item = &'a [u8]> + Clone) {
+    fn set<'a>(&mut self, fields: impl Iterator<Item = &'a [u8]> + Clone) -> Result<(), Error> {
         self.text.clear();
         self.fields.clear();
         // Reserve first: the pointers below must stay valid.
-        self.text.reserve(fields.clone().map(|f| f.len() + 1).sum());
+        memory::reserve(&mut self.text, fields.clone().map(|f| f.len() + 1).sum())?;
+        memory::reserve(&mut self.fields, fields.clone().count())?;
         let base: *const u8 = self.text.as_ptr();
         for field in fields {
             self.fields.push(base.wrapping_add(self.text.len()).cast());
             self.text.extend_from_slice(field);
             self.text.push(0);
         }
+        Ok(())
     }
 
-    fn set_row(&mut self, row: Row<'_>) {
-        self.set((0..row.len()).filter_map(|i| row.get(i)));
+    fn set_row(&mut self, row: Row<'_>) -> Result<(), Error> {
+        self.set(row.iter())
     }
 
     unsafe fn output(&self, fields: *mut *const *const c_char, n: *mut usize) {
@@ -227,7 +230,7 @@ pub unsafe extern "C" fn scanio_next(scanner: *mut Scanner, out_fields: *mut *co
         if !s.query.advance().map_err(while_doing("next"))? {
             return Ok(0);
         }
-        s.row.set_row(s.query.row());
+        s.row.set_row(s.query.row()).map_err(while_doing("scan"))?;
         s.row.output(out_fields, out_n);
         Ok(1)
     })
@@ -295,7 +298,7 @@ pub unsafe extern "C" fn scanio_topk_next(
     guard(-1, || {
         let t = handle(topk, "topk context")?;
         let Some((key, row)) = t.rows.next() else { return Ok(0) };
-        t.row.set((0..row.len()).filter_map(|i| row.get(i)));
+        t.row.set(row.iter()).map_err(while_doing("topk"))?;
         t.row.output(out_fields, out_n);
         put(out_key, key);
         Ok(1)
@@ -326,7 +329,7 @@ pub unsafe extern "C" fn scanio_order_by_next(order: *mut OrderBy, out_fields: *
     guard(-1, || {
         let o = handle(order, "order_by context")?;
         let Some(row) = o.rows.next() else { return Ok(0) };
-        o.row.set((0..row.len()).filter_map(|i| row.get(i)));
+        o.row.set(row.iter()).map_err(while_doing("order_by"))?;
         o.row.output(out_fields, out_n);
         Ok(1)
     })
@@ -356,6 +359,7 @@ pub unsafe extern "C" fn scanio_collect(scanner: *mut Scanner) -> *mut Collected
             if c.n_rows == 0 {
                 c.n_cols = row.len();
             }
+            memory::reserve(&mut c.text, row.iter().map(|f| f.len() + 1).sum()).map_err(while_doing("collect"))?;
             for field in row.iter() {
                 c.text.extend_from_slice(field);
                 c.text.push(0);
@@ -469,8 +473,9 @@ fn max_errors(n: usize) -> usize {
 }
 
 /// JSON text never contains NUL, so this does not lose anything.
-fn c_string(text: Vec<u8>) -> CString {
-    CString::new(text).unwrap_or_default()
+fn c_string(mut text: Vec<u8>) -> Result<CString, Error> {
+    memory::reserve(&mut text, 1)?;
+    Ok(CString::new(text).unwrap_or_default())
 }
 
 pub struct ValidationReport {
@@ -485,8 +490,8 @@ pub unsafe extern "C" fn scanio_validate(path: *const c_char, schema: *const c_c
         let extra = v.extra_columns().to_vec();
         let report = v.report(max_errors(errors)).map_err(while_checking("validate", &extra))?;
         let mut json = Vec::new();
-        report.write_json(&mut json);
-        Ok(Box::into_raw(Box::new(ValidationReport { json: c_string(json) })))
+        let json = report.write_json(&mut json).and_then(|()| c_string(json)).map_err(while_doing("validate"))?;
+        Ok(Box::into_raw(Box::new(ValidationReport { json })))
     })
 }
 
@@ -548,7 +553,7 @@ pub unsafe extern "C" fn scanio_validator_next(
         if !more.map_err(while_checking("validate", v.validator.extra_columns()))? {
             return Ok(0);
         }
-        v.row.set_row(v.validator.row());
+        v.row.set_row(v.validator.row()).map_err(while_doing("validate"))?;
         v.row.output(out_fields, out_n);
         put(out_row_number, v.validator.row_number());
         if !out_errors.is_null() {
@@ -557,8 +562,8 @@ pub unsafe extern "C" fn scanio_validator_next(
             } else {
                 let mut json = std::mem::take(&mut v.errors).into_bytes();
                 json.clear();
-                v.validator.write_errors(&mut json);
-                v.errors = c_string(json);
+                let json = v.validator.write_errors(&mut json).and_then(|()| c_string(json));
+                v.errors = json.map_err(while_doing("validate"))?;
                 out_errors.write(v.errors.as_ptr());
             }
         }
@@ -636,15 +641,15 @@ pub unsafe extern "C" fn scanio_validate_outcome(
         }
         let validator = match format {
             0 => path_from_bytes(input).and_then(|p| Validator::open(p, schema)),
-            1 => Validator::from_bytes(input, Format::Csv, schema),
-            2 => Validator::from_bytes(input, Format::Ndjson, schema),
+            1 => memory::copy(input).and_then(|text| Validator::from_bytes(text, Format::Csv, schema)),
+            2 => memory::copy(input).and_then(|text| Validator::from_bytes(text, Format::Ndjson, schema)),
             _ => return Err("invalid validation options".into()),
         };
         let mut json = Vec::new();
         let mut v = validator.map_err(while_doing("validate"))?;
         let extra = v.extra_columns().to_vec();
         v.write_outcome(&mut json, full == 1).map_err(while_checking("validate", &extra))?;
-        Ok(c_string(json).into_raw())
+        Ok(c_string(json).map_err(while_doing("validate"))?.into_raw())
     })
 }
 

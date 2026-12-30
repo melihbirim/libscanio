@@ -1,5 +1,8 @@
 //! A borrowed row.
 
+use crate::error::Result;
+use crate::memory::with_room;
+
 /// High bit of [`Span::start`]: the field lives in the side buffer, not in the
 /// record.
 const ALT: usize = 1 << (usize::BITS - 1);
@@ -77,17 +80,17 @@ impl<'a> Row<'a> {
     }
 
     #[inline]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + Clone + '_ {
         self.spans.iter().map(|s| self.resolve(*s))
     }
 
-    pub fn to_owned_row(&self) -> OwnedRow {
-        let mut row = OwnedRow { data: Vec::with_capacity(self.iter().map(<[u8]>::len).sum()), ends: Vec::with_capacity(self.len()) };
+    pub fn to_owned_row(&self) -> Result<OwnedRow> {
+        let mut row = OwnedRow { data: with_room(self.iter().map(<[u8]>::len).sum())?, ends: with_room(self.len())? };
         for f in self.iter() {
             row.data.extend_from_slice(f);
             row.ends.push(row.data.len());
         }
-        row
+        Ok(row)
     }
 }
 
@@ -117,7 +120,7 @@ impl OwnedRow {
         Some(&self.data[start..end])
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.len()).filter_map(|i| self.get(i))
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + Clone {
+        (0..self.len()).map(|i| self.get(i).unwrap_or_default())
     }
 }

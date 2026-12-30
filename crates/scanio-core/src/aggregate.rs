@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::memory::{copy, reserve};
 use crate::number::parse_numeric;
 use crate::query::Query;
 
@@ -61,14 +62,17 @@ impl Groups {
 
     /// The position of `key`, added if it is new.
     #[inline]
-    pub(crate) fn position(&mut self, key: &[u8]) -> usize {
+    pub(crate) fn position(&mut self, key: &[u8]) -> Result<usize> {
         if let Some(&i) = self.index.get(key) {
-            return i;
+            return Ok(i);
         }
         let i = self.entries.len();
-        self.index.insert(key.to_vec(), i);
-        self.entries.push((key.to_vec(), Aggregate::default()));
-        i
+        self.index.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        reserve(&mut self.entries, 1)?;
+        let (name, key) = (copy(key)?, copy(key)?);
+        self.index.insert(key, i);
+        self.entries.push((name, Aggregate::default()));
+        Ok(i)
     }
 
     #[inline]
@@ -83,7 +87,7 @@ pub fn group_by(q: &mut Query, group_column: usize, agg_column: usize) -> Result
     let mut groups = Groups::default();
     while q.advance()? {
         let Some(key) = q.field(group_column) else { continue };
-        let i = groups.position(key);
+        let i = groups.position(key)?;
         if let Some(v) = q.field(agg_column).and_then(parse_numeric) {
             groups.add(i, v);
         }

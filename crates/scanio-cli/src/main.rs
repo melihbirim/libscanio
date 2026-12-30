@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use args::{Args, OutputFormat, ValidateOutput, USAGE};
 use scanio_core::csv::write_field;
+use scanio_core::memory::{reserve_csv, reserve_json};
 use scanio_core::{
     describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer, write_json_string,
     Aggregate, ColumnNames, Error, Query, QueryOptions, Row, Validator,
@@ -62,8 +63,10 @@ impl Output {
     /// `names` are the keys for NDJSON.
     fn row(&mut self, row: Row<'_>, names: &[&[u8]], format: OutputFormat) -> Result<(), Failure> {
         let out = &mut self.pending;
+        let full = |e: Error| fail(1, format!("scan failed: {e}"));
         match format {
             OutputFormat::Csv => {
+                reserve_csv(out, row.iter()).map_err(full)?;
                 for (i, field) in row.iter().enumerate() {
                     if i > 0 {
                         out.push(b',');
@@ -72,6 +75,7 @@ impl Output {
                 }
             }
             OutputFormat::Ndjson => {
+                reserve_json(out, row.iter(), 0).map_err(full)?;
                 out.push(b'{');
                 for (i, field) in row.iter().enumerate() {
                     if i > 0 {
@@ -252,7 +256,7 @@ fn validate(args: &Args, schema_path: &[u8]) -> Result<u8, Failure> {
             Some(n) => n,
         };
         let report = v.report(max_errors).map_err(failed)?;
-        report.write_json(&mut out.pending);
+        report.write_json(&mut out.pending).map_err(failed)?;
         out.pending.push(b'\n');
         out.flush()?;
         return Ok((report.rows_invalid > 0) as u8);

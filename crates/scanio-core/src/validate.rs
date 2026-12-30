@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::import::write_csv_row;
 use crate::json::trim;
 use crate::json_value::{write_integer, write_json_string, write_json_strings, Json};
+use crate::memory::{copy, push, reserve, reserve_csv, reserve_json};
 use crate::number::parse_numeric;
 use crate::parallel;
 use crate::query::{Format, Query, QueryOptions};
@@ -312,30 +313,34 @@ impl Checker {
 
     /// Replaces `errors` by what is wrong with `row`.
     #[inline]
-    fn check(&self, row: Row<'_>, errors: &mut Vec<RowError>) {
+    fn check(&self, row: Row<'_>, errors: &mut Vec<RowError>) -> Result<()> {
         errors.clear();
+        reserve(errors, 1)?;
         if row.len() < self.n_columns {
             errors.push(RowError { column: None, kind: ErrorKind::TooFewFields });
         } else if row.len() > self.n_columns {
             errors.push(RowError { column: None, kind: ErrorKind::TooManyFields });
         }
         for rule in &self.rules {
+            reserve(errors, ErrorKind::ALL.len())?;
             if let Some(value) = row.get(rule.column) {
                 rule.check(value, |kind| errors.push(RowError { column: Some(rule.column), kind }));
             }
         }
+        Ok(())
     }
 
     /// Checks `row` and adds it to `out`. `errors` is a buffer.
     #[inline]
     pub(crate) fn add(&self, out: &mut Checked, errors: &mut Vec<RowError>, row: Row<'_>, options: CheckOptions) -> Result<()> {
-        self.check(row, errors);
+        self.check(row, errors)?;
         if options.utf8 && !row.parts().0.is_ascii() && row.iter().any(|f| std::str::from_utf8(f).is_err()) {
             return Err(Error::InvalidUtf8);
         }
         out.rows += 1;
         if errors.is_empty() {
             if options.valid_as_csv {
+                reserve_csv(&mut out.valid, row.iter())?;
                 write_csv_row(&mut out.valid, row.iter());
             }
             return Ok(());
@@ -347,9 +352,9 @@ impl Checker {
         }
         if out.errors_kept < options.keep_errors {
             out.errors_kept += errors.len();
-            let row = row.to_owned_row();
+            let row = row.to_owned_row()?;
             out.kept_bytes += row.bytes();
-            out.invalid.push(InvalidRow { number: out.rows, row, errors: errors.clone() });
+            push(&mut out.invalid, InvalidRow { number: out.rows, row, errors: copy(errors)? })?;
         }
         Ok(())
     }
@@ -383,8 +388,8 @@ impl InvalidRow {
     }
 
     /// Appends the errors as JSON.
-    pub fn write_errors(&self, out: &mut Vec<u8>, header: &[Vec<u8>]) {
-        write_list(out, &self.errors, |out, e| write_error(out, self.number, e, header, self.value(e)));
+    pub fn write_errors(&self, out: &mut Vec<u8>, header: &[Vec<u8>]) -> Result<()> {
+        write_list(out, &self.errors, |out, e| write_error(out, self.number, e, header, self.value(e)))
     }
 }
 
@@ -466,7 +471,7 @@ impl Validator {
         if self.finished || !self.query.advance()? {
             return Ok(false);
         }
-        self.checker.check(self.query.row(), &mut self.errors);
+        self.checker.check(self.query.row(), &mut self.errors)?;
         if self.errors.is_empty() {
             self.rows_valid += 1;
         } else {
@@ -571,7 +576,7 @@ impl Validator {
             }
             for row in &run.invalid {
                 for e in row.errors.iter().take(max_errors - report.errors.len()) {
-                    report.errors.push(ReportedError { row: row.number, error: *e, value: row.value(e).to_vec() });
+                    push(&mut report.errors, ReportedError { row: row.number, error: *e, value: copy(row.value(e))? })?;
                 }
             }
             Ok(true)
@@ -596,6 +601,7 @@ impl Validator {
         let mut first = true;
         self.check_all(CheckOptions { utf8: true, keep_errors: usize::MAX, ..Default::default() }, |run| {
             for row in &run.invalid {
+                reserve_json(out, row.row.iter(), 64)?;
                 if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
@@ -603,22 +609,21 @@ impl Validator {
                 write_json_strings(out, row.row.iter());
                 out.extend(b",\"errors\":");
                 write_list(out, &row.errors, |out, e| {
-                    out.push(b'{');
-                    write_error_fields(out, e, &header, row.value(e));
-                });
-                out.push(b'}');
+                    push(out, b'{')?;
+                    write_error_fields(out, e, &header, row.value(e))
+                })?;
+                push(out, b'}')?;
             }
             Ok(true)
         })?;
-        out.push(b']');
-        Ok(())
+        push(out, b']')
     }
 
     /// Appends the errors of the current row as JSON.
-    pub fn write_errors(&self, out: &mut Vec<u8>) {
+    pub fn write_errors(&self, out: &mut Vec<u8>) -> Result<()> {
         write_list(out, &self.errors, |out, e| {
-            write_error(out, self.row_number(), e, self.header(), e.value(self.row()));
-        });
+            write_error(out, self.row_number(), e, self.header(), e.value(self.row()))
+        })
     }
 }
 
@@ -665,7 +670,7 @@ impl Report {
         self.errors_total > self.errors.len() as u64
     }
 
-    pub fn write_json(&self, out: &mut Vec<u8>) {
+    pub fn write_json(&self, out: &mut Vec<u8>) -> Result<()> {
         out.push(b'{');
         for (name, n) in [
             ("rows_total", self.rows_total()),
@@ -690,31 +695,33 @@ impl Report {
             write_integer(out, n);
         }
         out.extend(b"},\"errors\":");
-        write_list(out, &self.errors, |out, e| write_error(out, e.row, &e.error, &self.header, &e.value));
-        out.push(b'}');
+        write_list(out, &self.errors, |out, e| write_error(out, e.row, &e.error, &self.header, &e.value))?;
+        push(out, b'}')
     }
 }
 
-fn write_list<T>(out: &mut Vec<u8>, items: &[T], mut write: impl FnMut(&mut Vec<u8>, &T)) {
-    out.push(b'[');
+fn write_list<T>(out: &mut Vec<u8>, items: &[T], mut write: impl FnMut(&mut Vec<u8>, &T) -> Result<()>) -> Result<()> {
+    push(out, b'[')?;
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            push(out, b',')?;
         }
-        write(out, item);
+        write(out, item)?;
     }
-    out.push(b']');
+    push(out, b']')
 }
 
-fn write_error(out: &mut Vec<u8>, row: u64, e: &RowError, header: &[Vec<u8>], value: &[u8]) {
+fn write_error(out: &mut Vec<u8>, row: u64, e: &RowError, header: &[Vec<u8>], value: &[u8]) -> Result<()> {
+    reserve(out, 32)?;
     out.extend(b"{\"row\":");
     write_integer(out, row);
     out.push(b',');
-    write_error_fields(out, e, header, value);
+    write_error_fields(out, e, header, value)
 }
 
 /// Everything after the row number, and the closing brace.
-fn write_error_fields(out: &mut Vec<u8>, e: &RowError, header: &[Vec<u8>], value: &[u8]) {
+fn write_error_fields(out: &mut Vec<u8>, e: &RowError, header: &[Vec<u8>], value: &[u8]) -> Result<()> {
+    reserve_json(out, [e.column_name(header), value].into_iter(), 128)?;
     out.extend(b"\"column\":");
     match e.column {
         Some(c) => write_integer(out, c as u64),
@@ -726,5 +733,5 @@ fn write_error_fields(out: &mut Vec<u8>, e: &RowError, header: &[Vec<u8>], value
     write_json_string(out, e.kind.name().as_bytes());
     out.extend(b",\"value\":");
     write_json_string(out, value);
-    out.push(b'}');
+    push(out, b'}')
 }

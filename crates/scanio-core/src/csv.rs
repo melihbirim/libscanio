@@ -8,6 +8,7 @@ use memchr::{memchr, memchr3};
 
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
+use crate::memory::{push, reserve};
 use crate::row::{Row, Span};
 
 /// Reusable buffers for one record's fields.
@@ -36,9 +37,9 @@ impl Fields {
         let may_stop = limits.max_fields.is_none();
         self.rest = self.each_field(line, 0, delimiter, limits, |spans, count, span| {
             if count <= wanted {
-                spans.push(span);
+                push(spans, span)?;
             }
-            count < wanted || !may_stop
+            Ok(count < wanted || !may_stop)
         })?;
         self.check_rest(line, delimiter)
     }
@@ -48,8 +49,8 @@ impl Fields {
     pub(crate) fn split_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
         if let Some(pos) = self.rest.take() {
             self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |spans, _, span| {
-                spans.push(span);
-                true
+                push(spans, span)?;
+                Ok(true)
             })?;
         }
         Ok(())
@@ -67,7 +68,7 @@ impl Fields {
     #[inline(never)]
     fn check_fields(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<()> {
         let unescaped = self.unescaped.len();
-        self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |_, _, _| true)?;
+        self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |_, _, _| Ok(true))?;
         self.unescaped.truncate(unescaped);
         Ok(())
     }
@@ -82,7 +83,7 @@ impl Fields {
         mut pos: usize,
         delimiter: u8,
         limits: &InputLimits,
-        mut take: impl FnMut(&mut Vec<Span>, usize, Span) -> bool,
+        mut take: impl FnMut(&mut Vec<Span>, usize, Span) -> Result<bool>,
     ) -> Result<Option<usize>> {
         let mut delimiters = Delimiters::new(line, pos, delimiter);
         let mut count = 0;
@@ -101,7 +102,7 @@ impl Fields {
                     None => (Span::line(pos, line.len()), None),
                 }
             };
-            let go_on = take(&mut self.spans, count, span);
+            let go_on = take(&mut self.spans, count, span)?;
             match next {
                 Some(next) if go_on => pos = next,
                 next => return Ok(next),
@@ -120,6 +121,8 @@ impl Fields {
             if line.get(q + 1) == Some(&b'"') {
                 // A doubled quote: from here on the field needs a copy.
                 out_start.get_or_insert(self.unescaped.len());
+                // The rest of the line is the most that can follow.
+                reserve(&mut self.unescaped, line.len() - from)?;
                 self.unescaped.extend_from_slice(&line[from..=q]);
                 from = q + 2;
                 continue;

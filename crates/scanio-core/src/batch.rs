@@ -1,6 +1,7 @@
 //! Rows as JSON text, many at a time.
 
 use crate::error::{Error, Result};
+use crate::memory::{append, push, reserve_json};
 use crate::json_value::{write_integer, write_json_strings};
 use crate::query::Query;
 use crate::validate::Validator;
@@ -25,6 +26,7 @@ pub fn read_rows(q: &mut Query, options: BatchOptions) -> Result<Option<Vec<u8>>
         if !q.advance()? {
             return Ok(false);
         }
+        reserve_json(out, q.row().iter(), 2)?;
         separate(out);
         write_json_strings(out, q.row().iter());
         Ok(true)
@@ -38,16 +40,17 @@ pub fn read_validated_rows(v: &mut Validator, options: BatchOptions) -> Result<O
         if !v.advance()? {
             return Ok(false);
         }
+        reserve_json(out, v.row().iter(), 64)?;
         separate(out);
         out.extend(b"{\"number\":");
         write_integer(out, v.row_number());
         out.extend(b",\"values\":");
         write_json_strings(out, v.row().iter());
         if !v.errors().is_empty() {
-            out.extend(b",\"errors\":");
-            v.write_errors(out);
+            append(out, b",\"errors\":")?;
+            v.write_errors(out)?;
         }
-        out.push(b'}');
+        push(out, b'}')?;
         Ok(true)
     })
 }
@@ -70,6 +73,6 @@ fn read(options: BatchOptions, mut next: impl FnMut(&mut Vec<u8>, fn(&mut Vec<u8
     if out.len() == 1 {
         return Ok(None);
     }
-    out.push(b']');
+    push(&mut out, b']')?;
     Ok(Some(out))
 }

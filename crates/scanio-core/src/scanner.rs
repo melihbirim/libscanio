@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::csv::Fields;
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
+use crate::memory::copy;
 use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 
@@ -53,7 +54,7 @@ impl Scanner {
         let mut fields = Fields::default();
         let line = reader.get(record);
         fields.split(line, options.delimiter, &options.limits, None)?;
-        let header = fields.row(line).iter().map(<[u8]>::to_vec).collect();
+        let header = fields.row(line).iter().map(copy).collect::<Result<_>>()?;
         Ok(Scanner { reader, options, header, fields, record, failed: None })
     }
 

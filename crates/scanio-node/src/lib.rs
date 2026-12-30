@@ -8,6 +8,7 @@ use napi::bindgen_prelude::{FromNapiValue, Unknown};
 use napi::ValueType;
 use napi_derive::napi;
 use scanio_core as core;
+use scanio_core::memory::{self, push, reserve_json};
 use scanio_core::{
     describe_error, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer, write_json_string,
     write_json_strings, Aggregate, BatchOptions, ColumnNames, Error, Json, OwnedRow, Predicate, Query, QueryOptions, Validator,
@@ -130,15 +131,20 @@ fn write_aggregate(out: &mut Vec<u8>, a: &Aggregate) {
     }
 }
 
-fn write_rows<'a>(out: &mut Vec<u8>, rows: impl Iterator<Item = &'a OwnedRow>) {
-    out.push(b'[');
+/// More than a number takes as text, and than what [`write_aggregate`] writes.
+const NUMBER: usize = 512;
+const AGGREGATE: usize = 5 * NUMBER;
+
+fn write_rows<'a>(out: &mut Vec<u8>, rows: impl Iterator<Item = &'a OwnedRow>) -> core::Result<()> {
+    push(out, b'[')?;
     for (i, row) in rows.enumerate() {
+        reserve_json(out, row.iter(), 2)?;
         if i > 0 {
             out.push(b',');
         }
         write_json_strings(out, row.iter());
     }
-    out.push(b']');
+    push(out, b']')
 }
 
 // ---- One-shot functions ----
@@ -211,6 +217,7 @@ pub fn group_by_json(path: Unknown, group_column: Unknown, agg_column: Unknown, 
             .map_err(named(&options.extra_columns))?;
         let mut out = vec![b'{'];
         for (i, (key, a)) in groups.entries().iter().enumerate() {
+            reserve_json(&mut out, [key.as_slice()].into_iter(), AGGREGATE)?;
             if i > 0 {
                 out.push(b',');
             }
@@ -219,7 +226,7 @@ pub fn group_by_json(path: Unknown, group_column: Unknown, agg_column: Unknown, 
             write_aggregate(&mut out, a);
             out.push(b'}');
         }
-        out.push(b'}');
+        push(&mut out, b'}')?;
         Ok(out)
     };
     json(run())
@@ -237,13 +244,14 @@ pub fn scan_array_json(path: Unknown, condition: Unknown, columns: Unknown, limi
         out.extend(b",\"rows\":[");
         let mut first = true;
         while q.advance().map_err(|e| named(q.extra_columns())(e))? {
+            reserve_json(&mut out, q.row().iter(), 2)?;
             if !first {
                 out.push(b',');
             }
             first = false;
             write_json_strings(&mut out, q.row().iter());
         }
-        out.extend(b"]}");
+        memory::append(&mut out, b"]}")?;
         Ok(out)
     };
     json(run())
@@ -271,15 +279,16 @@ pub fn topk_json(path: Unknown, column: Unknown, k: Unknown, condition: Unknown,
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");
-        write_rows(&mut out, top.iter().map(|(_, row)| row));
-        out.extend(b",\"keys\":[");
+        write_rows(&mut out, top.iter().map(|(_, row)| row))?;
+        memory::append(&mut out, b",\"keys\":[")?;
         for (i, (key, _)) in top.iter().enumerate() {
+            memory::reserve(&mut out, NUMBER)?;
             if i > 0 {
                 out.push(b',');
             }
             write_float(&mut out, *key);
         }
-        out.extend(b"]}");
+        memory::append(&mut out, b"]}")?;
         Ok(out)
     };
     json(run())
@@ -298,8 +307,8 @@ pub fn order_by_json(path: Unknown, column: Unknown, condition: Unknown, descend
         let mut out = b"{\"names\":".to_vec();
         write_names(&mut out, &q);
         out.extend(b",\"rows\":");
-        write_rows(&mut out, rows.iter());
-        out.push(b'}');
+        write_rows(&mut out, rows.iter())?;
+        push(&mut out, b'}')?;
         Ok(out)
     };
     json(run())
@@ -315,7 +324,7 @@ pub fn validate_json(path: Unknown, schema: Unknown, max_errors: Unknown) -> Res
         let extra = v.extra_columns().to_vec();
         let report = v.report(max_errors).map_err(named(&extra))?;
         let mut out = Vec::new();
-        report.write_json(&mut out);
+        report.write_json(&mut out)?;
         Ok(out)
     };
     json(run())
@@ -394,7 +403,13 @@ fn handle(v: Unknown, invalid: &str) -> Result<i64> {
 
 /// The only element of a JSON array, without its brackets.
 fn unwrap_single(batch: std::result::Result<Option<Vec<u8>>, Failed>) -> Result<Option<String>> {
-    batch_text(batch.map(|rows| rows.map(|r| r[1..r.len() - 1].to_vec())))
+    batch_text(batch.map(|rows| {
+        rows.map(|mut r| {
+            r.pop();
+            r.remove(0);
+            r
+        })
+    }))
 }
 
 fn batch_text(batch: std::result::Result<Option<Vec<u8>>, Failed>) -> Result<Option<String>> {

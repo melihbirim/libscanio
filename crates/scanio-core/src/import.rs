@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::csv::write_field;
 use crate::error::Result;
 use crate::json_value::write_json_strings;
+use crate::memory::{append, reserve_csv, reserve_json, with_room};
 use crate::validate::{CheckOptions, Validator};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,8 +30,10 @@ impl NewFile<'_> {
     const BUFFER: usize = 64 * 1024;
 
     fn create(path: &Path) -> Result<NewFile<'_>> {
+        // First, because nothing deletes the file if this fails.
+        let pending = with_room(Self::BUFFER)?;
         let file = File::options().write(true).create_new(true).open(path)?;
-        Ok(NewFile { path, file: Some(file), pending: Vec::with_capacity(Self::BUFFER), keep: false })
+        Ok(NewFile { path, file: Some(file), pending, keep: false })
     }
 
     fn flush_if_full(&mut self) -> Result<()> {
@@ -68,19 +71,21 @@ pub fn write_to_files(v: &mut Validator, accepted: &Path, rejected: &Path) -> Re
     let mut good = NewFile::create(accepted)?;
     let mut bad = NewFile::create(rejected)?;
     v.check_header_utf8()?;
+    reserve_csv(&mut good.pending, v.header().iter().map(Vec::as_slice))?;
     write_csv_row(&mut good.pending, v.header().iter().map(Vec::as_slice));
     let header = v.header().to_vec();
     let mut errors_total = 0;
     v.check_all(CheckOptions { keep_errors: usize::MAX, valid_as_csv: true, utf8: true, stop_at_invalid: false }, |run| {
         errors_total += run.errors_total;
-        good.pending.extend_from_slice(&run.valid);
+        append(&mut good.pending, &run.valid)?;
         good.flush_if_full()?;
         for row in &run.invalid {
+            reserve_json(&mut bad.pending, row.row.iter(), 64)?;
             bad.pending.extend(b"{\"values\":");
             write_json_strings(&mut bad.pending, row.row.iter());
             bad.pending.extend(b",\"errors\":");
-            row.write_errors(&mut bad.pending, &header);
-            bad.pending.extend(b"}\n");
+            row.write_errors(&mut bad.pending, &header)?;
+            append(&mut bad.pending, b"}\n")?;
             bad.flush_if_full()?;
         }
         Ok(true)

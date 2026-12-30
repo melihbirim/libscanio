@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
+use crate::memory::copy;
 use crate::reader::{is_blank, Blank, ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 
@@ -63,7 +64,7 @@ impl NdjsonScanner {
         header.add_columns(&options.extra_columns);
         let columns = header.names.len();
         Ok(NdjsonScanner {
-            first: first.to_vec(),
+            first: copy(first)?,
             reader,
             limits,
             is_array,
