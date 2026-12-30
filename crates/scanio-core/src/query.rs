@@ -1,6 +1,7 @@
 //! Filter, projection and limit over a CSV or JSON source.
 
 use std::cmp::Ordering;
+use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -9,7 +10,7 @@ use crate::json::JsonHeader;
 use crate::memory::reserve;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
-use crate::reader::DEFAULT_CHUNK_SIZE;
+use crate::reader::{ChunkReader, DEFAULT_CHUNK_SIZE};
 use crate::row::{Row, Span};
 use crate::scanner::{Scanner, ScannerOptions};
 
@@ -195,6 +196,46 @@ impl Query {
         Ok(Self::new(source, options))
     }
 
+    /// Reads a pipe, which can only be read once. By default it is JSON if it
+    /// starts with `{` or `[`, and else CSV. The names are known only now, so the
+    /// options that need them follow in [`Query::configure`].
+    pub fn from_stream(stream: Box<dyn Read + Send>, format: Option<Format>) -> Result<Query> {
+        let options = QueryOptions::default();
+        let mut reader = ChunkReader::from_stream(stream, DEFAULT_CHUNK_SIZE)?;
+        let format = match format {
+            Some(format) => format,
+            None if matches!(reader.first_byte()?, Some(b'{' | b'[')) => Format::Ndjson,
+            None => Format::Csv,
+        };
+        let source = match format {
+            Format::Csv => Source::Csv(Box::new(Scanner::start(reader, options.csv())?)),
+            Format::Ndjson => Source::Ndjson(Box::new(NdjsonScanner::start(reader, options.ndjson())?)),
+        };
+        Ok(Self::new(source, options))
+    }
+
+    /// Sets the columns, the predicates, the limit and the extra columns of a query
+    /// that has not been read from. The other options are not used.
+    pub fn configure(mut self, options: QueryOptions) -> Result<Query> {
+        self.add_columns(&options.extra_columns)?;
+        Ok(Self::new(self.source, options))
+    }
+
+    /// Whether the next row can be read without waiting for a pipe.
+    pub fn has_more(&self) -> bool {
+        match &self.source {
+            Source::Csv(s) => s.has_more(),
+            Source::Ndjson(s) => s.has_more(),
+        }
+    }
+
+    /// Extra columns that were in no record so far. At the end of the input that is
+    /// an error, but a limit can end the scan before that.
+    pub fn missing_columns(&self) -> Vec<&[u8]> {
+        let Source::Ndjson(s) = &self.source else { return Vec::new() };
+        self.extra_columns().iter().enumerate().filter(|&(i, _)| !s.has_seen(i)).map(|(_, name)| &name[..]).collect()
+    }
+
     fn new(source: Source, options: QueryOptions) -> Query {
         let extra = options.extra_columns.len();
         let columns = match &source {
@@ -232,7 +273,7 @@ impl Query {
         Ok(())
     }
 
-    pub(crate) fn format(&self) -> Format {
+    pub fn format(&self) -> Format {
         match &self.source {
             Source::Csv(_) => Format::Csv,
             Source::Ndjson(_) => Format::Ndjson,

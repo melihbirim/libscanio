@@ -56,7 +56,7 @@ impl Scanner {
         Self::start(ChunkReader::from_bytes(bytes.into(), options.chunk_size)?, options)
     }
 
-    fn start(mut reader: ChunkReader, options: ScannerOptions) -> Result<Scanner> {
+    pub(crate) fn start(mut reader: ChunkReader, options: ScannerOptions) -> Result<Scanner> {
         let record = reader.next_line(&options.limits)?.ok_or(Error::EmptyFile)?;
         let mut fields = Fields::default();
         let line = reader.get(record);
@@ -66,6 +66,10 @@ impl Scanner {
         fields.split(line, options.delimiter, &options.limits, None)?;
         let header = fields.row(line).iter().map(copy).collect::<Result<_>>()?;
         Ok(Scanner { reader, options, header, fields, record, failed: None })
+    }
+
+    pub(crate) fn has_more(&self) -> bool {
+        self.reader.has_more(true)
     }
 
     pub fn header(&self) -> &[Vec<u8>] {

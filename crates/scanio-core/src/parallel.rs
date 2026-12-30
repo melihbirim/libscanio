@@ -25,6 +25,7 @@ use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
 use crate::reader::{first_text, is_blank, open_file, separates, without_cr, Blank, LineCount, ObjectScan, BOM};
 use crate::row::{OwnedRow, Row};
+use crate::stats::{most_frequent, ColumnStats};
 use crate::validate::{CheckOptions, Checked, Checker};
 
 const WORKER_CHUNK: usize = 1024 * 1024;
@@ -299,16 +300,18 @@ fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 
 /// How many rows the file has, by counting lines or objects without parsing.
 pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
-    let path = path.as_ref();
+    count_rows_as(path.as_ref(), Format::of(path.as_ref()), threads)
+}
+
+fn count_rows_as(path: &Path, format: Format, threads: usize) -> Result<usize> {
     let file = SharedFile::open(path)?;
-    if let Some(start) = file.array_start(Format::of(path))? {
+    if let Some(start) = file.array_start(format)? {
         let mut n = 0;
         file.for_each_object_end(start, |_| n += 1)?;
         return Ok(n);
     }
-    let format = Format::of(path);
     // The rows are not read, but without line ends there is nothing to count.
-    if format == Format::Csv && Query::open(path, QueryOptions::default()).err() == Some(Error::UnsupportedLineEnding) {
+    if format == Format::Csv && Query::open(path, QueryOptions { format: Some(format), ..Default::default() }).err() == Some(Error::UnsupportedLineEnding) {
         return Err(Error::UnsupportedLineEnding);
     }
     let ranges = file.split_lines(file.start, thread_count(threads, file.size))?;
@@ -361,6 +364,7 @@ impl<'a> Table<'a> {
     fn open(path: &Path, options: &'a QueryOptions) -> Result<Table<'a>> {
         let file = SharedFile::open(path)?;
         let q = Query::open(path, QueryOptions {
+            format: options.format,
             delimiter: options.delimiter,
             extra_columns: options.extra_columns.clone(),
             ..Default::default()
@@ -489,12 +493,12 @@ impl<'a> Table<'a> {
     }
 }
 
-/// How many rows match the predicates. Of the options only `delimiter`,
-/// `predicates`, `negate` and `extra_columns` are used.
+/// How many rows match the predicates. Of the options only `format`,
+/// `delimiter`, `predicates`, `negate` and `extra_columns` are used.
 pub fn count_rows_where(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> Result<usize> {
     let path = path.as_ref();
     if options.predicates.is_empty() {
-        return if options.negate { Ok(0) } else { count_rows(path, threads) };
+        return if options.negate { Ok(0) } else { count_rows_as(path, options.format.unwrap_or_else(|| Format::of(path)), threads) };
     }
     let table = Table::open(path, options)?;
     // In JSON every line is checked as a whole.
@@ -607,12 +611,13 @@ pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usi
 /// the file is better read by one thread.
 pub(crate) fn check(
     path: &Path,
+    format: Format,
     checker: &Checker,
     options: CheckOptions,
     threads: usize,
     mut visit: impl FnMut(Checked) -> Result<bool>,
 ) -> Result<bool> {
-    let all = QueryOptions { extra_columns: checker.extra_columns().to_vec(), ..Default::default() };
+    let all = QueryOptions { format: Some(format), extra_columns: checker.extra_columns().to_vec(), ..Default::default() };
     let table = Table::open(path, &all)?;
     if thread_count(threads, table.bytes()) == 1 {
         return Ok(false);
@@ -715,6 +720,62 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
     };
     table.read_blocks(threads, BLOCK, Aggregate::default(), read, |total, values| {
         values.into_iter().for_each(|v| total.add(v));
+        Ok(true)
+    })
+}
+
+/// [`crate::frequencies`] for a file, in the same order.
+pub fn frequencies(path: impl AsRef<Path>, options: &QueryOptions, column: usize, threads: usize) -> Result<Vec<(Vec<u8>, usize)>> {
+    if is_special(options) {
+        return crate::frequencies(&mut Query::open(path, options.clone())?, column);
+    }
+    frequency_blocks(&Table::open(path.as_ref(), options)?, column, threads, BLOCK)
+}
+
+fn frequency_blocks(table: &Table<'_>, column: usize, threads: usize, block: u64) -> Result<Vec<(Vec<u8>, usize)>> {
+    let need = Need::Checked(table.last_column([column]));
+    let read = |_: &Groups, range| {
+        table.read(range, need, Groups::default(), |_, _| true, |groups, row| groups.tally(row.get(column).unwrap_or_default(), 1))
+    };
+    let groups = table.read_blocks(threads, block, Groups::default(), read, |total, groups| {
+        for (value, a) in groups.entries() {
+            total.tally(value, a.count)?;
+        }
+        Ok(true)
+    })?;
+    most_frequent(groups)
+}
+
+/// [`crate::stats`] for a file, bit for bit.
+pub fn stats(path: impl AsRef<Path>, options: &QueryOptions, n: usize, threads: usize) -> Result<Vec<ColumnStats>> {
+    if is_special(options) {
+        return crate::stats(&mut Query::open(path, options.clone())?, n);
+    }
+    // The numbers of a block are kept until they are added up.
+    stats_blocks(&Table::open(path.as_ref(), options)?, n, threads, BLOCK / 8)
+}
+
+fn stats_blocks(table: &Table<'_>, n: usize, threads: usize, block: u64) -> Result<Vec<ColumnStats>> {
+    type Part = (ColumnStats, Vec<f64>);
+    let read = |total: &Vec<ColumnStats>, range| {
+        // A column that has text already needs no numbers.
+        let part: Vec<Part> = total.iter().map(|t| (t.kinds(), Vec::new())).collect();
+        table.read(range, Need::UpTo(None), part, |_, _| true, |part, row| {
+            for (i, (column, numbers)) in part.iter_mut().enumerate() {
+                if let Some(number) = column.add(row.get(i).unwrap_or_default())? {
+                    push(numbers, number)?;
+                }
+            }
+            Ok(())
+        })
+    };
+    table.read_blocks(threads, block, vec![ColumnStats::default(); n], read, |total, part| {
+        for (total, (column, numbers)) in total.iter_mut().zip(part) {
+            total.merge(&column)?;
+            if total.is_number() {
+                numbers.into_iter().for_each(|v| total.add_to_sum(v));
+            }
+        }
         Ok(true)
     })
 }
@@ -834,6 +895,36 @@ mod tests {
                     let want = crate::top_k(&mut q, 1, k, descending).unwrap();
                     assert_eq!(top_k_blocks(&table, 1, k, descending, threads, block).unwrap(), want, "{k} {descending}");
                 }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn statistics_in_blocks_are_the_sequential_ones() {
+        let mut text = String::from("id,g,v,when,ok,mixed,none\n");
+        for i in 0..3000u64 {
+            let (id, v) = (9_007_199_254_740_992 + i * 7919 % 3000, (i % 97) as f64 * 0.1 + 1e15 * (i % 5) as f64);
+            let mixed = if i == 2000 { "text".into() } else { i.to_string() };
+            text += &format!("{id},k{},{v},2024-01-{:02},{},{mixed},\n", i * i % 41, i % 28 + 1, i % 3 == 0);
+        }
+        let path = std::env::temp_dir().join(format!("scanio_stats_blocks_{}.csv", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let open = || Query::open(&path, QueryOptions::default()).unwrap();
+        let want = crate::stats(&mut open(), 7).unwrap();
+        let types: Vec<_> = want.iter().map(ColumnStats::type_name).collect();
+        assert_eq!(types, ["integer", "string", "float", "datetime", "boolean", "string", "empty"]);
+        // Their floats are equal.
+        assert_eq!(want[0].range(), Some((&b"9007199254740992"[..], &b"9007199254743991"[..])));
+        assert_eq!(want[3].range(), Some((&b"2024-01-01"[..], &b"2024-01-28"[..])));
+        assert_eq!((want[1].range(), want[5].range(), want[5].avg()), (None, None, None));
+        assert_eq!(want[2].avg(), crate::aggregate(&mut open(), 2).unwrap().avg());
+        let options = QueryOptions::default();
+        let table = Table::open(&path, &options).unwrap();
+        for threads in [1, 2, 3, 8] {
+            for block in [9, 100, 4096, 1 << 20] {
+                assert_eq!(stats_blocks(&table, 7, threads, block).unwrap(), want, "{threads} threads, blocks of {block}");
+                assert_eq!(frequency_blocks(&table, 1, threads, block).unwrap(), crate::frequencies(&mut open(), 1).unwrap());
             }
         }
         std::fs::remove_file(&path).unwrap();

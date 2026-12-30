@@ -75,6 +75,14 @@ impl Groups {
         Ok(i)
     }
 
+    /// Counts `key` another `n` times.
+    #[inline]
+    pub(crate) fn tally(&mut self, key: &[u8], n: usize) -> Result<()> {
+        let i = self.position(key)?;
+        self.entries[i].1.count += n;
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn add(&mut self, position: usize, v: f64) {
         self.entries[position].1.add(v);
