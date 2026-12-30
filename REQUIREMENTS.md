@@ -3,7 +3,7 @@
 ## Current priority: 1.0
 
 One well tested release instead of several small ones. The version is set and the
-[release notes](docs/releases/v1.0.0.md) are written. It is published by pushing the tag `v1.0.0`.
+[release notes](docs/releases/v1.0.0.md) are written, but it waits for the command line below.
 
 The Rust version has replaced Zig in this repository. The last Zig version is 0.2.2, in the git history.
 
@@ -20,9 +20,34 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
+- [ ] The command line for people in a terminal, see below. It changes the output, so it cannot wait for 1.1.
+
 After 1.0, if a test shows that it is worth it: a Polars plugin, where libscanio reads and filters the file and Polars does the rest.
 
 Later, if someone needs it: a strict mode that checks every JSON record completely ([issue 11](https://github.com/melihbirim/libscanio/issues/11)), Parquet, one row per list element, `tags[0]`.
+
+## The command line
+
+For people who look into logs and exports in a terminal. `xsv` for JSON and CSV, but small.
+
+Decided:
+
+- Rows have a line with the column names first. `--no-header` leaves it out. `--format ndjson` has the names in every row, as now, and `--count` prints a number only.
+- Short commands next to `scanio <file> [options]`, which stays:
+  - `scanio stats <file>`: per column its type, empty values, minimum, maximum and average.
+  - `scanio freq <file> <column>`: every value and how often it occurs, most frequent first.
+  - `scanio top <file> <column>`: the 10 rows with the largest numbers.
+- `--where`, `--limit` and `--format` mean the same in every command.
+
+Proposed, not decided:
+
+- `-` as the file reads a pipe. JSON is recognised by a `{` or `[` at the start, and `--from csv` or `--from ndjson` overrules that. A pipe is read on one thread, so it is slower than a file.
+- In a terminal the rows are a table with aligned columns, and only the first 20 unless `--limit` says otherwise, with a note that there are more. In a pipe or a file: CSV with every row.
+- A file with the name of a command is read with `./stats`.
+
+Work this takes: `stats` is only in the Python package today, with one pass per column, and has to move to the core. `freq` and `top` use what the core has. Reading a pipe is new: the column names and the rows are read by opening the file twice.
+
+Not planned: joins, splitting files, a query language.
 
 ## The rewrite in Rust
 
