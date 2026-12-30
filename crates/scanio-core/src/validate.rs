@@ -231,7 +231,7 @@ impl Rule {
     }
 }
 
-fn is_integer(value: &[u8]) -> bool {
+pub(crate) fn is_integer(value: &[u8]) -> bool {
     let t = trim(value, b" \t");
     let digits = match t {
         [b'-' | b'+', rest @ ..] => rest,
@@ -240,7 +240,7 @@ fn is_integer(value: &[u8]) -> bool {
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
-fn is_boolean(value: &[u8]) -> bool {
+pub(crate) fn is_boolean(value: &[u8]) -> bool {
     let t = trim(value, b" \t");
     t.eq_ignore_ascii_case(b"true") || t.eq_ignore_ascii_case(b"false")
 }
@@ -252,7 +252,7 @@ fn two(a: u8, b: u8) -> Option<u32> {
 
 /// ISO 8601: a date that exists, optionally with a time, fractional seconds and
 /// a zone.
-fn is_datetime(value: &[u8]) -> bool {
+pub(crate) fn is_datetime(value: &[u8]) -> bool {
     datetime(trim(value, b" \t")).is_some()
 }
 
@@ -422,9 +422,19 @@ pub struct Validator {
 
 impl Validator {
     pub fn open(path: impl AsRef<Path>, schema: &[u8]) -> Result<Validator> {
+        Self::open_as(path, None, schema)
+    }
+
+    /// `format` is taken from the file name by default.
+    pub fn open_as(path: impl AsRef<Path>, format: Option<Format>, schema: &[u8]) -> Result<Validator> {
         let path = path.as_ref();
-        let v = Self::new(Query::open(path, QueryOptions::default())?, schema)?;
+        let v = Self::new(Query::open(path, QueryOptions { format, ..Default::default() })?, schema)?;
         Ok(Validator { path: Some(path.to_owned()), ..v })
+    }
+
+    /// Checks the rows of a query that has not been read from.
+    pub fn from_query(query: Query, schema: &[u8]) -> Result<Validator> {
+        Self::new(query, schema)
     }
 
     pub fn from_bytes(bytes: impl Into<Vec<u8>>, format: Format, schema: &[u8]) -> Result<Validator> {
@@ -493,7 +503,7 @@ impl Validator {
             let before = (self.rows_valid, self.rows_invalid);
             (self.rows_valid, self.rows_invalid) = (0, 0);
             let (valid, invalid) = (&mut self.rows_valid, &mut self.rows_invalid);
-            if parallel::check(&path, &self.checker, options, self.threads, |run| count(valid, invalid, run, &mut visit))? {
+            if parallel::check(&path, self.query.format(), &self.checker, options, self.threads, |run| count(valid, invalid, run, &mut visit))? {
                 self.finished = true;
                 return Ok(());
             }

@@ -19,6 +19,8 @@ pub(crate) const BOM: &[u8] = b"\xef\xbb\xbf";
 enum Input {
     File(File),
     Bytes(Cursor<Vec<u8>>),
+    /// A pipe: it can only be read once.
+    Stream(Box<dyn Read + Send>),
 }
 
 /// Opens a file that can be read more than once, and returns its size.
@@ -141,15 +143,39 @@ impl ChunkReader {
         Self::new(Input::Bytes(bytes), chunk_size)
     }
 
+    pub(crate) fn from_stream(mut stream: Box<dyn Read + Send>, chunk_size: usize) -> Result<ChunkReader> {
+        if chunk_size == 0 {
+            return Err(Error::InvalidChunkSize);
+        }
+        let mut start = Vec::with_capacity(BOM.len());
+        Read::by_ref(&mut stream).take(BOM.len() as u64).read_to_end(&mut start)?;
+        if start.is_empty() {
+            return Err(Error::EmptyFile);
+        }
+        if start != BOM {
+            stream = Box::new(Cursor::new(start).chain(stream));
+        }
+        Self::new(Input::Stream(stream), chunk_size)
+    }
+
     fn new(input: Input, chunk_size: usize) -> Result<ChunkReader> {
         Ok(ChunkReader { input, chunk: zeroed(chunk_size)?, len: 0, pos: 0, eof: false, array_ended: false, joined: Vec::new() })
     }
 
     pub(crate) fn fill(&mut self) -> Result<()> {
+        self.len = 0;
+        self.pos = 0;
+        self.read_more()
+    }
+
+    /// Reads into the free part of the chunk, which is not empty.
+    fn read_more(&mut self) -> Result<()> {
+        let free = &mut self.chunk[self.len..];
         let n = loop {
             let read = match &mut self.input {
-                Input::File(f) => f.read(&mut self.chunk),
-                Input::Bytes(b) => b.read(&mut self.chunk),
+                Input::File(f) => f.read(free),
+                Input::Bytes(b) => b.read(free),
+                Input::Stream(s) => s.read(free),
             };
             match read {
                 Ok(n) => break n,
@@ -157,10 +183,28 @@ impl ChunkReader {
                 Err(e) => return Err(e.into()),
             }
         };
-        self.len = n;
-        self.pos = 0;
+        self.len += n;
         self.eof |= n == 0;
         Ok(())
+    }
+
+    /// The first byte that is not white space, without consuming anything.
+    /// `None` if there is none in the first chunk.
+    pub(crate) fn first_byte(&mut self) -> Result<Option<u8>> {
+        loop {
+            if let Some(i) = first_text(self.pending()) {
+                return Ok(Some(self.chunk[self.pos + i]));
+            }
+            if self.eof || self.len == self.chunk.len() {
+                return Ok(None);
+            }
+            self.read_more()?;
+        }
+    }
+
+    /// Whether the next line, or any of the next object, has been read already.
+    pub(crate) fn has_more(&self, lines: bool) -> bool {
+        if lines { memchr(b'\n', self.pending()).is_some() } else { !self.pending().is_empty() }
     }
 
     /// Skips white space, and a `[` if it comes next.

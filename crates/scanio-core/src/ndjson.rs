@@ -53,7 +53,7 @@ impl NdjsonScanner {
         Self::start(ChunkReader::from_bytes(bytes.into(), options.chunk_size)?, options)
     }
 
-    fn start(mut reader: ChunkReader, options: NdjsonOptions) -> Result<NdjsonScanner> {
+    pub(crate) fn start(mut reader: ChunkReader, options: NdjsonOptions) -> Result<NdjsonScanner> {
         let limits = options.limits;
         let is_array = reader.starts_an_array()?;
         let (first, mut header) = match next_record(&mut reader, is_array, &limits)? {
@@ -87,6 +87,15 @@ impl NdjsonScanner {
     pub(crate) fn add_columns(&mut self, names: &[Vec<u8>]) {
         self.header.add_columns(names);
         self.want = self.header.names.len();
+    }
+
+    pub(crate) fn has_more(&self) -> bool {
+        !self.first_used || self.reader.has_more(!self.is_array)
+    }
+
+    /// Whether the extra column `i` was in any record so far.
+    pub(crate) fn has_seen(&self, i: usize) -> bool {
+        self.fields.seen().get(i).is_some_and(|&seen| seen)
     }
 
     pub(crate) fn into_header(self) -> JsonHeader {
