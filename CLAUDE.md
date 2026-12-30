@@ -44,4 +44,4 @@ python3 tests/cli_test.py        # the command, against a model in Python
 
 - `rustup target add wasm32-wasip1`, then `scripts/build-playground.sh` writes the page to `target/playground`. `node tests/playground_test.mjs` compares it with the native command.
 - `web/_headers` lets the page fetch nothing but its own files. Keep it that way: the page promises that data is not uploaded.
-- Deploy only when asked: `npx wrangler pages deploy target/playground --project-name libscanio --branch main` (Cloudflare Pages, `libscanio.pages.dev`).
+- Deploy only when asked: `npx wrangler pages deploy target/playground --project-name libscanio --branch main` (Cloudflare Pages, `libscanio.birim.one` and `libscanio.pages.dev`).
