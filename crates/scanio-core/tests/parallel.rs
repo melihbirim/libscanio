@@ -145,6 +145,61 @@ fn blank_and_broken_json_lines_are_the_same_everywhere() {
 }
 
 #[test]
+fn every_function_agrees_with_one_thread() {
+    let value = |i: usize| match i % 7 {
+        0 => "text".to_string(),
+        n => format!("{}", (i * 31 % 50) as f64 * 0.1 + n as f64),
+    };
+    let rows = || (0..40_000).map(|i| (i, value(i), i * i % 23));
+    let csv: String = rows().map(|(i, v, k)| format!("{i},{v},k{k}\n")).collect();
+    let json: Vec<String> = rows().map(|(i, v, k)| format!("{{\"id\":{i},\"v\":\"{v}\",\"k\":\"k{k}\"}}")).collect();
+    for (suffix, text) in [
+        (".csv", format!("id,v,k\n{csv}")),
+        (".ndjson", json.join("\n")),
+        (".json", format!("[{}] {{\"not\":\"a row\"}}", json.join(","))),
+    ] {
+        let file = TempFile::new(suffix, &text);
+        for options in [QueryOptions::default(), filter(&[Predicate::new(1, Op::Gt, "3")], false), filter(&[Predicate::new(2, Op::Eq, "k4")], true)] {
+            let open = || Query::open(&file, options.clone()).unwrap();
+            let groups = scanio_core::group_by(&mut open(), 2, 1).unwrap().into_entries();
+            let total = scanio_core::aggregate(&mut open(), 1).unwrap();
+            let top = scanio_core::top_k(&mut open(), 1, 25, true).unwrap();
+            let columns = QueryOptions { columns: Some(vec![2, 0, 2]), ..options.clone() };
+            let mut q = Query::open(&file, columns.clone()).unwrap();
+            let mut ids = Vec::new();
+            while q.advance().unwrap() {
+                ids.extend_from_slice(q.row().get(1).unwrap());
+            }
+            for threads in THREADS {
+                assert_eq!(parallel::group_by(&file, &options, 2, 1, threads).unwrap().into_entries(), groups);
+                assert_eq!(parallel::aggregate(&file, &options, 1, threads).unwrap(), total);
+                assert_eq!(parallel::top_k(&file, &options, 1, 25, true, threads).unwrap(), top);
+                let c = parallel::scan_columns(&file, &columns, threads).unwrap();
+                assert!(c.columns.len() == 3 && c.columns[1].data == ids && c.columns[0].data == c.columns[2].data);
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_rows_are_errors_with_every_number_of_threads() {
+    let json = format!("[{}{{\"a\":1", "{\"a\":1},".repeat(60_000));
+    let csv = format!("a,b,c\n{}1,2,\"x\n", "1,2,3\n".repeat(60_000));
+    for (file, error) in [(TempFile::new(".json", &json), Error::InvalidJson), (TempFile::new(".csv", &csv), Error::UnterminatedQuote)] {
+        let options = QueryOptions::default();
+        for threads in THREADS {
+            assert_eq!(parallel::group_by(&file, &options, 0, 0, threads).err(), Some(error));
+            assert_eq!(parallel::top_k(&file, &options, 0, 1, true, threads).err(), Some(error));
+            assert_eq!(parallel::scan_columns(&file, &options, threads).err(), Some(error));
+            if error == Error::InvalidJson {
+                assert_eq!(parallel::count_rows(&file, threads), Err(error));
+                assert_eq!(parallel::count_rows_where(&file, &filter(&[Predicate::new(0, Op::Eq, "1")], false), threads), Err(error));
+            }
+        }
+    }
+}
+
+#[test]
 fn columns_that_only_a_late_record_has() {
     let line = "{\"a\":1}\n".repeat(60_000);
     let text = format!("{line}{{\"a\":2,\"b\":{{\"c\":7}}}}\n{line}");

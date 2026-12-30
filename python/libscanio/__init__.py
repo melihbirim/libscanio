@@ -213,14 +213,19 @@ def _open_for(path, wanted, where, stop=False):
 def scan_array(path, columns=None, where=None, limit=None, as_dict=False, negate=False):
     """Materialize matching rows as tuples or dictionaries, created in CPython.
 
-    With no projection/limit, retain the native parallel columnar collector.
-    Projected/limited scans use direct native batches. Memory grows with results.
+    Without a limit, every core reads the file and the rows are created from the
+    collected columns. With one, rows come from native batches. Memory grows with
+    the results.
     """
     ctx = _open_query(path, columns, where, limit, negate)
     try:
-        if columns is None and limit is None:
-            owner = _call("columnar", ctx)
-            return _call("columnar_rows", owner, as_dict)
+        if limit is None:
+            try:
+                return _call("columnar_rows", _call("columnar", ctx), as_dict)
+            except ScanError as e:
+                # Over 4 GiB in one column. Batches have no such limit.
+                if columns is None or "ColumnTooLarge" not in str(e):
+                    raise
         result = []
         while True:
             batch = _call("next_batch", ctx, 1024, 1024 * 1024, as_dict)
@@ -272,15 +277,8 @@ def aggregate(path, column, where=None):
 def group_by(path, group_column, agg_column, where=None):
     """Group by one column, aggregating another (count/sum/min/max/avg per group).
 
-    v1: one group column, one aggregate column. CSV without a WHERE clause
-    uses every core. NDJSON, JSON and any WHERE clause use one thread.
+    v1: one group column, one aggregate column.
     """
-    if where is None:
-        p = _path(path)
-        names = _probe(p)
-        gcol, acol = names.resolve(group_column), names.resolve(agg_column)
-        if not names.extra:
-            return _call("group_by_parallel", p, gcol, acol)
     ctx, (gcol, acol) = _open_for(path, [group_column, agg_column], where)
     try:
         return _call("group_by", ctx, gcol, acol)

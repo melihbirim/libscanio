@@ -392,21 +392,21 @@ fn check_column(q: &Query, column: usize) -> Result<()> {
 
 #[no_mangle]
 pub unsafe extern "C" fn py_query_aggregate(q: *mut QueryHandle, column: usize, out: *mut CAggregate, error: *mut c_char) -> c_int {
-    let QueryHandle { query: q, options, .. } = &mut *q;
+    let QueryHandle { query: q, options, path } = &mut *q;
     guard_named(-1, error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, column)?;
-        *out = (&core::aggregate(q, column)?).into();
+        *out = (&parallel::aggregate(path, options, column, 0)?).into();
         Ok(0)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn py_group_by(q: *mut QueryHandle, group_column: usize, agg_column: usize, error: *mut c_char) -> *mut Groups {
-    let QueryHandle { query: q, options, .. } = &mut *q;
+    let QueryHandle { query: q, options, path } = &mut *q;
     guard_named(ptr::null_mut(), error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, group_column)?;
         check_column(q, agg_column)?;
-        Ok(boxed(core::group_by(q, group_column, agg_column)?))
+        Ok(boxed(parallel::group_by(path, options, group_column, agg_column, 0)?))
     })
 }
 
@@ -444,12 +444,12 @@ pub unsafe extern "C" fn py_group_by_close(g: *mut Groups) {
 /// With `top` the best `k` rows and their keys, otherwise all rows.
 #[no_mangle]
 pub unsafe extern "C" fn py_query_sort(q: *mut QueryHandle, column: usize, k: usize, descending: c_int, top: c_int, context: *mut c_void, emit: Emit, error: *mut c_char) -> c_int {
-    let QueryHandle { query: q, options, .. } = &mut *q;
+    let QueryHandle { query: q, options, path } = &mut *q;
     guard_named(-1, error, ERROR_BUFFER, &options.extra_columns, || {
         check_column(q, column)?;
         let mut out = Emitter::new(context, emit);
         if top != 0 {
-            for (key, row) in core::top_k(q, column, k, descending != 0)? {
+            for (key, row) in parallel::top_k(path, options, column, k, descending != 0, 0)? {
                 out.send(row.iter(), &[], 0, key, KEYED_ROW)?;
             }
         } else {

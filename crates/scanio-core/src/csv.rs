@@ -16,6 +16,8 @@ pub(crate) struct Fields {
     spans: Vec<Span>,
     /// Unescaped quoted fields.
     unescaped: Vec<u8>,
+    /// Where [`Fields::split`] stopped, if there is more.
+    rest: Option<usize>,
 }
 
 impl Fields {
@@ -30,23 +32,18 @@ impl Fields {
     pub(crate) fn split(&mut self, line: &[u8], delimiter: u8, limits: &InputLimits, stop: Option<usize>) -> Result<()> {
         self.spans.clear();
         self.unescaped.clear();
+        self.rest = None;
         let wanted = stop.map_or(usize::MAX, |s| s.saturating_add(1));
         let mut pos = 0;
         let mut count = 0;
         loop {
             limits.check_field(count)?;
             count += 1;
-            let (span, next) = if line.get(pos) == Some(&b'"') {
-                self.quoted(line, pos + 1, delimiter)?
-            } else {
-                match find_delimiter(line, pos, delimiter) {
-                    Some(end) => (Span::line(pos, end), Some(end + 1)),
-                    None => (Span::line(pos, line.len()), None),
-                }
-            };
+            let (span, next) = self.field(line, pos, delimiter)?;
             if count <= wanted {
                 self.spans.push(span);
                 if count == wanted && limits.max_fields.is_none() {
+                    self.rest = next;
                     return Ok(());
                 }
             }
@@ -55,6 +52,38 @@ impl Fields {
                 None => return Ok(()),
             }
         }
+    }
+
+    /// Adds the fields that [`Fields::split`] left out.
+    #[inline]
+    pub(crate) fn split_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
+        while let Some(pos) = self.rest.take() {
+            let (span, next) = self.field(line, pos, delimiter)?;
+            self.spans.push(span);
+            self.rest = next;
+        }
+        Ok(())
+    }
+
+    /// Fails if [`Fields::split_rest`] would, which takes a quote.
+    #[inline]
+    pub(crate) fn check_rest(&mut self, line: &[u8], delimiter: u8) -> Result<()> {
+        match self.rest {
+            Some(pos) if memchr(b'"', &line[pos..]).is_some() => self.split_rest(line, delimiter),
+            _ => Ok(()),
+        }
+    }
+
+    /// The field that starts at `pos`, and where the next one starts.
+    #[inline]
+    fn field(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<(Span, Option<usize>)> {
+        if line.get(pos) == Some(&b'"') {
+            return self.quoted(line, pos + 1, delimiter);
+        }
+        Ok(match find_delimiter(line, pos, delimiter) {
+            Some(end) => (Span::line(pos, end), Some(end + 1)),
+            None => (Span::line(pos, line.len()), None),
+        })
     }
 
     /// `open` is the position after the opening quote. Returns the field and
