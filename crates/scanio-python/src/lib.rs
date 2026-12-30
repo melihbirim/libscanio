@@ -454,7 +454,7 @@ pub unsafe extern "C" fn py_query_sort(q: *mut QueryHandle, column: usize, k: us
                 out.send(row.iter(), &[], 0, key, KEYED_ROW)?;
             }
         } else {
-            for row in core::order_by(q, column, descending != 0)? {
+            for row in parallel::order_by(path, options, column, descending != 0, 0)? {
                 out.send(row.iter(), &[], 0, 0.0, ROW)?;
             }
         }

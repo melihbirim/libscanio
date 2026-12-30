@@ -1,11 +1,12 @@
 //! The best `k` rows by a numeric column, and full sorting by any column.
 
 use std::cmp::Ordering;
+use std::thread;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::number::parse_numeric;
 use crate::query::Query;
-use crate::row::OwnedRow;
+use crate::row::{OwnedRow, Row};
 
 /// Holds the best `k` entries. Once full it is a heap with the worst at the
 /// top, so memory depends on `k` and not on the number of rows.
@@ -88,35 +89,91 @@ pub fn top_k(q: &mut Query, column: usize, k: usize, descending: bool) -> Result
 /// All matching rows sorted by `column`: as numbers where both sides are
 /// numbers, otherwise as bytes. Equal rows keep their file order.
 pub fn order_by(q: &mut Query, column: usize, descending: bool) -> Result<Vec<OwnedRow>> {
-    let mut rows = Vec::new();
-    let mut keys = Vec::new();
-    // The text of the column where the rows do not have it.
-    let mut hidden: Vec<Vec<u8>> = Vec::new();
+    let mut rows = Unsorted::default();
     while q.advance()? {
-        let (row, field) = (q.row(), q.field(column));
-        keys.push(field.and_then(parse_numeric));
-        if row.len() <= column && field.is_some() {
-            hidden.push(field.unwrap_or_default().to_vec());
-        }
-        rows.push(row.to_owned_row());
+        rows.push(q.row(), q.field(column), column);
     }
-    let text = |i: usize| hidden.get(i).map(Vec::as_slice).or(rows[i].get(column)).unwrap_or_default();
-
-    let goes_after = |a: usize, b: usize| {
-        let order = match (keys[a], keys[b]) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            _ => text(a).cmp(text(b)),
-        };
-        if descending { order.is_lt() } else { order.is_gt() }
-    };
-    let order = merge_sort((0..rows.len()).collect(), &goes_after);
-    Ok(order.into_iter().map(|i| std::mem::take(&mut rows[i])).collect())
+    rows.sort(column, descending, 1)
 }
+
+#[derive(Default)]
+pub(crate) struct Unsorted {
+    rows: Vec<OwnedRow>,
+    keys: Vec<Option<f64>>,
+    /// The text of the column where the rows do not have it.
+    hidden: Vec<Vec<u8>>,
+}
+
+impl Unsorted {
+    /// `field` is the text to sort by, which may be missing in `row`.
+    pub(crate) fn push(&mut self, row: Row<'_>, field: Option<&[u8]>, column: usize) {
+        self.keys.push(field.and_then(parse_numeric));
+        if let (None, Some(field)) = (row.get(column), field) {
+            self.hidden.push(field.to_vec());
+        }
+        self.rows.push(row.to_owned_row());
+    }
+
+    pub(crate) fn append(&mut self, mut other: Unsorted) {
+        self.rows.append(&mut other.rows);
+        self.keys.append(&mut other.keys);
+        self.hidden.append(&mut other.hidden);
+    }
+
+    pub(crate) fn sort(self, column: usize, descending: bool, threads: usize) -> Result<Vec<OwnedRow>> {
+        let Unsorted { mut rows, keys, hidden } = self;
+        let text = |i: usize| hidden.get(i).map(Vec::as_slice).or(rows[i].get(column)).unwrap_or_default();
+        let goes_after = |a: usize, b: usize| {
+            let order = match (keys[a], keys[b]) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                _ => text(a).cmp(text(b)),
+            };
+            if descending { order.is_lt() } else { order.is_gt() }
+        };
+        let order = merge_sort((0..rows.len()).collect(), threads, &goes_after)?;
+        Ok(order.into_iter().map(|i| std::mem::take(&mut rows[i])).collect())
+    }
+}
+
+const RUN: usize = 16;
 
 /// Stable. The standard sort may panic when the comparison is not a total
 /// order, and a column that mixes numbers and text does not have one.
-fn merge_sort(mut items: Vec<usize>, goes_after: &impl Fn(usize, usize) -> bool) -> Vec<usize> {
-    const RUN: usize = 16;
+///
+/// The same items are compared whatever the number of threads is, so the result
+/// is the same even without a total order.
+fn merge_sort(mut items: Vec<usize>, threads: usize, goes_after: &(impl Fn(usize, usize) -> bool + Sync)) -> Result<Vec<usize>> {
+    let mut width = RUN;
+    while width < items.len().div_ceil(threads) {
+        width *= 2;
+    }
+    let mut other = vec![0; items.len()];
+    let blocks = items.chunks_mut(width).zip(other.chunks_mut(width));
+    each_on_a_thread(blocks, |(block, buffer)| sort_block(block, buffer, goes_after))?;
+    while width < items.len() {
+        let pairs = items.chunks(2 * width).zip(other.chunks_mut(2 * width));
+        each_on_a_thread(pairs, |(pair, into)| merge(pair, width, into, goes_after))?;
+        std::mem::swap(&mut items, &mut other);
+        width *= 2;
+    }
+    Ok(items)
+}
+
+fn each_on_a_thread<T: Send>(items: impl ExactSizeIterator<Item = T>, work: impl Fn(T) + Sync) -> Result<()> {
+    if items.len() < 2 {
+        items.for_each(work);
+        return Ok(());
+    }
+    thread::scope(|scope| {
+        let work = &work;
+        for item in items {
+            thread::Builder::new().spawn_scoped(scope, move || work(item)).map_err(|_| Error::SystemResources)?;
+        }
+        Ok(())
+    })
+}
+
+fn sort_block(items: &mut [usize], buffer: &mut [usize], goes_after: &impl Fn(usize, usize) -> bool) {
     for run in items.chunks_mut(RUN) {
         for i in 1..run.len() {
             let item = run[i];
@@ -128,29 +185,38 @@ fn merge_sort(mut items: Vec<usize>, goes_after: &impl Fn(usize, usize) -> bool)
             run[j] = item;
         }
     }
-    let mut from = items;
-    let mut into = Vec::with_capacity(from.len());
+    let (mut from, mut into) = (items, buffer);
+    let mut swapped = false;
     let mut width = RUN;
     while width < from.len() {
-        into.clear();
-        for pair in from.chunks(2 * width) {
-            let (mut a, mut b) = pair.split_at(width.min(pair.len()));
-            while let ([x, a_rest @ ..], [y, b_rest @ ..]) = (a, b) {
-                if goes_after(*x, *y) {
-                    into.push(*y);
-                    b = b_rest;
-                } else {
-                    into.push(*x);
-                    a = a_rest;
-                }
-            }
-            into.extend_from_slice(a);
-            into.extend_from_slice(b);
+        for (pair, into) in from.chunks(2 * width).zip(into.chunks_mut(2 * width)) {
+            merge(pair, width, into, goes_after);
         }
         std::mem::swap(&mut from, &mut into);
+        swapped = !swapped;
         width *= 2;
     }
-    from
+    if swapped {
+        into.copy_from_slice(from);
+    }
+}
+
+/// Merges the first `width` items of `pair` with the rest.
+fn merge(pair: &[usize], width: usize, into: &mut [usize], goes_after: &impl Fn(usize, usize) -> bool) {
+    let (mut a, mut b) = pair.split_at(width.min(pair.len()));
+    let mut at = 0;
+    while let ([x, a_rest @ ..], [y, b_rest @ ..]) = (a, b) {
+        if goes_after(*x, *y) {
+            into[at] = *y;
+            b = b_rest;
+        } else {
+            into[at] = *x;
+            a = a_rest;
+        }
+        at += 1;
+    }
+    into[at..at + a.len()].copy_from_slice(a);
+    into[at + a.len()..].copy_from_slice(b);
 }
 
 #[cfg(test)]
@@ -161,10 +227,15 @@ mod tests {
     fn merge_sort_is_stable_at_every_size() {
         for n in 0..200usize {
             let keys: Vec<usize> = (0..n).map(|i| i * 7919 % 13).collect();
-            let got = merge_sort((0..n).collect(), &|a, b| keys[a] > keys[b]);
             let mut want: Vec<usize> = (0..n).collect();
             want.sort_by_key(|&i| keys[i]);
-            assert_eq!(got, want);
+            for threads in [1, 2, 3, 8] {
+                let got = merge_sort((0..n).collect(), threads, &|a, b| keys[a] > keys[b]);
+                assert_eq!(got, Ok(want.clone()));
+                // Not an order at all, and still the same with every number of threads.
+                let odd = |a: usize, b: usize| (keys[a] * 5 + keys[b] * 3) % 7 > 3;
+                assert_eq!(merge_sort((0..n).collect(), threads, &odd), merge_sort((0..n).collect(), 1, &odd));
+            }
         }
     }
 }
