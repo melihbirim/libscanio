@@ -162,9 +162,8 @@ def read_raw(path):
     """Split a fixture independently of libscanio. For CSV that means
     Python's own csv.reader: since the reader gained RFC 4180 quoting,
     the stdlib module is a genuinely independent implementation of the
-    same contract, which is exactly what an oracle should be. (The one
-    case they disagree on — a quoted field spanning a newline — the
-    reader rejects outright and no fixture contains.)"""
+    same contract, which is exactly what an oracle should be. Fields with
+    line breaks are in tests/cli_test.py: this function splits lines first."""
     if path.endswith(".ndjson"):
         header = None
         for line in open(path, encoding="utf-8"):

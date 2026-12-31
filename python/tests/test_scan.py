@@ -340,8 +340,28 @@ try:
 finally:
     os.unlink(QUOTED_P)
 
-# The one shape this reader cannot represent: a record spanning lines.
-# Every entry point must say so rather than hand back a torn row.
+# Records over several lines, in every entry point and next to Python's own reader.
+import csv as _csv
+MULTI_P = "_test_multiline.csv"
+MULTI = [["1", "ACME,\nInc.", "7"], ["2", 'say "hi"\r\n\r\nbye', "9"], ["3", "\n", "8"]] * 30_000
+with open(MULTI_P, "w", encoding="utf-8", newline="") as f:
+    _csv.writer(f).writerows([["id", "two\nlines", "n"], *MULTI])
+try:
+    want = [tuple(row) for row in MULTI]
+    check("line breaks in quotes: schema", libscanio.schema(MULTI_P), ["id", "two\nlines", "n"])
+    check("line breaks in quotes: count", libscanio.count(MULTI_P), len(want))
+    check("line breaks in quotes: count with a filter", libscanio.count(MULTI_P, where="n > 7"), 60_000)
+    check("line breaks in quotes: scan", [tuple(r.values()) for r in libscanio.scan(MULTI_P)] == want, True)
+    check("line breaks in quotes: scan_array", libscanio.scan_array(MULTI_P) == want, True)
+    check("line breaks in quotes: scan_array of a column", libscanio.scan_array(MULTI_P, columns=["two\nlines"]) == [(r[1],) for r in want], True)
+    check("line breaks in quotes: aggregate", libscanio.aggregate(MULTI_P, "n")["sum"], 24.0 * 30_000)
+    check("line breaks in quotes: topk", libscanio.topk(MULTI_P, "n", 1)[0]["two\nlines"], 'say "hi"\r\n\r\nbye')
+    check("line breaks in quotes: order_by", [r["id"] for r in libscanio.order_by(MULTI_P, "n")] == ["1"] * 30_000 + ["3"] * 30_000 + ["2"] * 30_000, True)
+    check("line breaks in quotes: validate", libscanio.validate(MULTI_P, {"n": {"type": "integer", "max": 9}}), True)
+finally:
+    os.unlink(MULTI_P)
+
+# A quote that does not end. Every entry point must say so.
 BADQ_P = "_test_badquote.csv"
 with open(BADQ_P, "w", encoding="utf-8") as f:
     f.write('a,b\n1,"oops\n')

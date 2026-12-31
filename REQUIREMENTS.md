@@ -18,6 +18,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Every core for validation: outcome, report and files, with the results of one thread.
 - [x] Every core for `order_by`, also with the results of one thread.
 - [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
+- [x] Line breaks in quoted CSV fields, everywhere and on every core. A plain `count` was wrong for them.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 - [x] The command line for people in a terminal, see below.
@@ -104,7 +105,8 @@ Correctness first, then speed.
 - Blank NDJSON lines are skipped everywhere, and a broken one is an error everywhere but in a plain `count`, which does not read the lines. Zig: `scan` failed on both, `scan_array` and a filtered `count` skipped both, a plain `count` counted both.
 - A JSON array that is cut off in the middle of a record is an error everywhere, and so is one that is cut off between two records or has something other than objects in it. Text after its closing `]` is an error too, and so is a comma that is missing or too many. Zig ignored the text in `scan`; `count` and `scan_array` dropped the record and read on after the `]`.
 - Every mistake in a JSON record is an error, also in a column that the query does not need: `{"a":1,}`, `{"a":oops}`, `{"a":01}`. Zig accepted these. `NaN` and `Infinity` are still accepted.
-- A CSV quote that does not end is an error everywhere but in a plain `count`, also behind the last column that is needed. Zig did not look there.
+- A quoted CSV field can have line breaks. A record over several lines can have up to 16 MiB: without a limit one missing quote would read the rest of the file into memory. The threads cut the file at a line break outside quotes, which shows as soon as a quote comes near. Where none does in 64 KiB they assume so, and if the piece before ends inside quotes, what comes after is cut again and read again. Zig failed, and its plain `count` counted lines.
+- A CSV quote that does not end is an error everywhere, also behind the last column that is needed. Zig did not look there.
 - In Node.js, an argument of the wrong type is a `TypeError`. Zig treated it as empty, 0 or missing, so `limit: '10'` returned no rows.
 - A `.csv` file that starts with `[` is CSV everywhere. Zig read it as JSON in `count` and `scan_array`.
 - A JSON column that the first record lacks can be named in a query or a validation schema. It is an `UnknownColumn` error at the end of the scan if no record has it. Zig knew only the columns of the first record.

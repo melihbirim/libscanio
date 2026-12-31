@@ -103,7 +103,7 @@ def random_table(r):
         "ms": lambda i: r.choice([str(r.randrange(1000)), f"{r.uniform(-50, 50):.3f}"]),
         "when": lambda i: f"2024-0{r.randint(1, 9)}-1{r.randrange(10)} 10:00:00",
         "ok": lambda i: r.choice(["true", "false"]),
-        "text": lambda i: r.choice(['a, "b"', "é ü", "x" * 60, "", "7"]),
+        "text": lambda i: r.choice(['a, "b"', "é ü", "x" * 60, "", "7", "two\nlines", '\r\n"a",\n\n1,2\n']),
         "mostly": lambda i: "text" if i == 700 else str(i % 50),
         "nothing": lambda i: "",
     }
@@ -410,8 +410,22 @@ def multiline_checks(d):
     text = b'id,name,kind\n1,"ACME,\nInc.",6\n2,other,6\n'
     path = d / "multi.csv"
     path.write_bytes(text)
+    schema = d / "multi.schema"
+    schema.write_text('{"id": {"type": "integer", "max": 1}}')
+    first = 'id,name,kind\n1,"ACME,\nInc.",6\n'
+    for args, want in [
+        (["--count"], "2\n"),
+        (["--count", "--where", "kind = 6"], "2\n"),
+        ([], text.decode()),
+        (["--limit", 1], first),
+        (["--columns", "name", "--where", "id = 1", "--format", "ndjson"], '{"name":"ACME,\\nInc."}\n'),
+        (["--where", "id = 1", "--format", "table"], "id  name        kind\n--  ----------  ----\n 1  ACME, Inc.     6\n"),
+        (["--validate", schema, "--valid"], first),
+    ]:
+        check(f"line break in quotes {args}", (run(path, *args), run("-", *args, stdin=text)), ((0, want, ""),) * 2)
+    path.write_bytes(text + b'3,"no end,6\n4,x,6\n')
     for args in [["--count"], ["--count", "--where", "kind = 6"], []]:
-        check(f"line break in quotes {args}", (run(path, *args)[0], run("-", *args, stdin=text)[0]), (1, 1))
+        check(f"a quote without an end {args}", (run(path, *args)[0], run("-", *args, stdin=path.read_bytes())[0]), (1, 1))
 
 
 def both(d, text, *args):

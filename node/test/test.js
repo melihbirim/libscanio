@@ -376,7 +376,19 @@ async function main() {
     fs.unlinkSync(qPath);
   }
 
-  // The one shape this reader cannot represent: a record spanning lines.
+  // Records over several lines.
+  const multiPath = path.join(os.tmpdir(), `libscanio_multiline_${process.pid}.csv`);
+  fs.writeFileSync(multiPath, 'id,text\n1,"ACME,\nInc."\n2,"a ""b""\r\n"\r\n');
+  try {
+    check('line breaks in quotes: scan', await collect(libscanio.scan(multiPath)),
+      [{ id: '1', text: 'ACME,\nInc.' }, { id: '2', text: 'a "b"\r\n' }]);
+    check('line breaks in quotes: scanArray', libscanio.scanArray(multiPath), [['1', 'ACME,\nInc.'], ['2', 'a "b"\r\n']]);
+    check('line breaks in quotes: count', libscanio.count(multiPath), 2);
+  } finally {
+    fs.unlinkSync(multiPath);
+  }
+
+  // A quote that does not end.
   const badPath = path.join(os.tmpdir(), `libscanio_badquote_${process.pid}.csv`);
   fs.writeFileSync(badPath, 'a,b\n1,"oops\n');
   try {

@@ -15,9 +15,10 @@ For custom limits, use `InputLimits { max_record_bytes: Some(1024 * 1024),
 max_fields: Some(256) }`. Each `None` independently disables that limit;
 zero permits no bytes or fields. Limits are inclusive.
 
-- CSV and NDJSON record bytes include everything before LF, including CR
-  in CRLF. JSON-array record bytes include the object's braces but exclude
-  surrounding separators. CSV remains line-oriented; multiline CSV is unsupported.
+- CSV and NDJSON record bytes include everything before the LF that ends the
+  record, including CR in CRLF and line breaks in quoted CSV fields. JSON-array record bytes include the object's braces but exclude
+  surrounding separators. A CSV record
+  over several lines has a limit of 16 MiB even without `InputLimits`.
 - CSV fields and JSON members count toward `max_fields`. Members of nested
   objects and members outside the first record's schema also count; members
   inside lists do not.

@@ -362,7 +362,7 @@ fn errors() {
     let empty = TempFile::new(".csv", "");
     assert_eq!(parallel::count_rows(&empty, 2), Err(Error::EmptyFile));
     assert_eq!(parallel::scan_columns(&empty, &filter(&[], false), 2).err(), Some(Error::EmptyFile));
-    let torn = TempFile::new(".csv", "a,b\n1,\"x\n2,y\"\n");
+    let torn = TempFile::new(".csv", "a,b\n1,\"x\n2,y\n");
     let any = [Predicate::new(1, Op::Eq, "x")];
     assert_eq!(parallel::count_rows_where(&torn, &filter(&any, false), 1), Err(Error::UnterminatedQuote));
     assert_eq!(parallel::scan_columns(&torn, &filter(&[], false), 1).err(), Some(Error::UnterminatedQuote));

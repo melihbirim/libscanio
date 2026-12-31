@@ -26,7 +26,7 @@ use crate::memory::{append, push, reserve, with_room, zeroed};
 use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
-use crate::quoting::RecordCount;
+use crate::quoting::{Quoting, RecordCount, MAX_MULTILINE};
 use crate::reader::{
     is_blank, open_file, without_cr, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
 };
@@ -35,6 +35,9 @@ use crate::stats::{self, ColumnStats};
 use crate::validate::{CheckOptions, Checked, Checker};
 
 const WORKER_CHUNK: usize = 1024 * 1024;
+/// How much is read to find out whether a line break is inside quotes. Little in
+/// the tests of this file, so that they are often wrong about it.
+const LOOK_AHEAD: usize = if cfg!(test) { 12 } else { 64 * 1024 };
 const MIN_BYTES_PER_THREAD: u64 = 64 * 1024;
 
 /// How many worker threads this process has started. For tests.
@@ -149,6 +152,58 @@ impl SharedFile {
         }
     }
 
+    /// Calls `f` with each CSV record of `range`, without its line ending. `f` says
+    /// that it is an [`Error::UnterminatedQuote`] if the record goes on after this
+    /// line, and then gets all of it.
+    fn for_each_record(&self, range: Range, delimiter: u8, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        // The start of a record that began in an earlier chunk.
+        let mut partial: Vec<u8> = Vec::new();
+        // Set once `partial` has a line break.
+        let mut open: Option<Quoting> = None;
+        self.for_each_chunk(range, |mut chunk| {
+            loop {
+                if let Some(quoting) = &mut open {
+                    let end = quoting.find_end(chunk);
+                    let part = &chunk[..end.unwrap_or(chunk.len())];
+                    if partial.len() + part.len() > MAX_MULTILINE {
+                        return Err(Error::UnterminatedQuote);
+                    }
+                    append(&mut partial, part)?;
+                    let Some(end) = end else { return Ok(()) };
+                    f(&partial[..without_cr(&partial)])?;
+                    partial.clear();
+                    open = None;
+                    chunk = &chunk[end + 1..];
+                }
+                let Some(n) = memchr(b'\n', chunk) else { return append(&mut partial, chunk) };
+                let part = &chunk[..n];
+                let done = if partial.is_empty() {
+                    f(&part[..without_cr(part)])
+                } else {
+                    append(&mut partial, part)?;
+                    f(&partial[..without_cr(&partial)])
+                };
+                match done {
+                    Ok(()) => partial.clear(),
+                    Err(Error::UnterminatedQuote) => {
+                        if partial.is_empty() {
+                            append(&mut partial, part)?;
+                        }
+                        push(&mut partial, b'\n')?;
+                        open = Some(Quoting::open(delimiter));
+                    }
+                    Err(e) => return Err(e),
+                }
+                chunk = &chunk[n + 1..];
+            }
+        })?;
+        match open {
+            Some(quoting) if quoting.is_open() => Err(Error::UnterminatedQuote),
+            None if partial.is_empty() => Ok(()),
+            _ => f(&partial[..without_cr(&partial)]),
+        }
+    }
+
     /// Calls `f` with each `{...}` in `range`, up to the end of the list. If the
     /// records are a list, the range that goes to the end of the file must have
     /// that end.
@@ -246,17 +301,82 @@ impl SharedFile {
         Ok(found.unwrap_or(self.size).min(self.size))
     }
 
-    /// Cuts the lines from `start` on into at most `n` ranges.
-    fn split_lines(&self, start: u64, n: usize) -> Result<Vec<Range>> {
+    /// Where the CSV record ends that is in the state `quoting` at `pos`.
+    fn end_of_record(&self, mut quoting: Quoting, pos: u64) -> Result<u64> {
+        let file = self.file()?;
+        let mut buf = zeroed(64 * 1024)?;
+        let mut at = pos;
+        while at < self.size {
+            let n = Self::read_at(&file, &mut buf, at)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(end) = quoting.find_end(&buf[..n]) {
+                return Ok((at + end as u64 + 1).min(self.size));
+            }
+            at += n as u64;
+        }
+        Ok(self.size)
+    }
+
+    /// The start of a CSV record after `pos`. If there are no quotes behind the
+    /// next line break nothing says whether it is inside some. Then this is where
+    /// the next line starts, and [`Table::recut`] helps if that was wrong.
+    fn after_next_record(&self, pos: u64, delimiter: u8) -> Result<u64> {
+        let line = self.after_next_newline(pos)?;
+        let mut buf = zeroed(LOOK_AHEAD.min((self.size - line) as usize))?;
+        let mut n = 0;
+        let file = self.file()?;
+        while n < buf.len() {
+            match Self::read_at(&file, &mut buf[n..], line + n as u64)? {
+                0 => break,
+                read => n += read,
+            }
+        }
+        match Quoting::after_any_line(delimiter, &buf[..n]) {
+            Some((quoting, at)) => self.end_of_record(quoting, line + at as u64),
+            None => Ok(line),
+        }
+    }
+
+    /// Cuts the lines from `start` on into at most `n` ranges. `next` finds the
+    /// first place to cut after a position.
+    fn split_lines(&self, start: u64, n: usize, next: impl Fn(u64) -> Result<u64>) -> Result<Vec<Range>> {
         let step = (self.size - start) / n as u64;
         let mut ranges = with_room(n)?;
         let mut from = start;
         while ranges.len() + 1 < n && from < self.size {
-            let end = self.after_next_newline(from + step)?;
+            let end = next(from + step)?;
             ranges.push(Range { start: from, end });
             from = end;
         }
         ranges.push(Range { start: from, end: self.size });
+        Ok(ranges)
+    }
+
+    /// Cuts the CSV records from `start` on into ranges of about `step` bytes. This
+    /// reads all of them.
+    fn split_records(&self, start: u64, step: u64, delimiter: u8) -> Result<Vec<Range>> {
+        let mut ranges = Vec::new();
+        let mut quoting = Quoting::new(delimiter);
+        let (mut from, mut base) = (start, start);
+        self.for_each_chunk(Range { start, end: self.size }, |chunk| {
+            let mut pos = 0;
+            while pos < chunk.len() {
+                let skip = (from + step).saturating_sub(base + pos as u64).min((chunk.len() - pos) as u64) as usize;
+                quoting.count_ends(&chunk[pos..pos + skip]);
+                pos += skip;
+                let Some(end) = quoting.find_end(&chunk[pos..]) else { break };
+                pos += end + 1;
+                push(&mut ranges, Range { start: from, end: base + pos as u64 })?;
+                from = base + pos as u64;
+            }
+            base += chunk.len() as u64;
+            Ok(())
+        })?;
+        if from < self.size || ranges.is_empty() {
+            push(&mut ranges, Range { start: from, end: self.size })?;
+        }
         Ok(ranges)
     }
 
@@ -326,19 +446,6 @@ fn run<R: Copy + Sync, T: Send>(ranges: &[R], threads: usize, work: impl Fn(R) -
     })
 }
 
-fn sum(counts: Vec<Result<usize>>) -> Result<usize> {
-    counts.into_iter().sum()
-}
-
-/// The results, or the error of the last worker that failed.
-fn all<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
-    let failed = results.iter().rev().find_map(|r| r.as_ref().err().copied());
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(results.into_iter().flatten().collect()),
-    }
-}
-
 /// How many rows the file has, by counting lines or objects without parsing.
 pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
     count_rows_as(path.as_ref(), &QueryOptions::default(), threads)
@@ -346,8 +453,20 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
 
 fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<usize> {
     let format = options.format.unwrap_or_else(|| Format::of(path));
+    if format == Format::Csv {
+        let table = Table::open(path, options)?;
+        let count = |piece: Piece| {
+            let mut records = RecordCount::new(options.delimiter());
+            table.parts[piece.part].file.for_each_chunk(piece.range, |chunk| {
+                records.add(chunk);
+                Ok(())
+            })?;
+            records.total()
+        };
+        return Ok(table.read_all(threads, count)?.into_iter().sum());
+    }
     if !options.more_files.is_empty() {
-        let one = QueryOptions { format: Some(format), delimiter: options.delimiter, at: options.at.clone(), ..Default::default() };
+        let one = QueryOptions { format: Some(format), at: options.at.clone(), ..Default::default() };
         let table = Table::open(path, options)?;
         // Without a line in it a file has no rows here.
         let count = |part: &Part| match count_rows_as(&part.file.path, &one, threads) {
@@ -357,45 +476,28 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
         return table.parts.iter().map(count).sum();
     }
     let mut file = SharedFile::open(path, true)?;
-    if format == Format::Ndjson {
-        let mut reader = ChunkReader::open(path, DEFAULT_CHUNK_SIZE)?;
-        let (shape, start, _) = reader.find_records(options.at.as_deref(), &InputLimits::UNLIMITED)?;
-        (file.shape, file.records) = (shape, start);
-        if shape != Shape::Lines {
-            let mut n = 0;
-            file.for_each_object_end(start, |_| n += 1)?;
-            file.check_after_list(options.at.as_deref())?;
-            return Ok(n);
-        }
-    } else if options.at.is_some() {
-        return Err(Error::UnknownList);
-    }
-    // The rows are not read, but without line ends there is nothing to count.
-    if format == Format::Csv && Query::open(path, QueryOptions { format: Some(format), ..Default::default() }).err() == Some(Error::UnsupportedLineEnding) {
-        return Err(Error::UnsupportedLineEnding);
+    let mut reader = ChunkReader::open(path, DEFAULT_CHUNK_SIZE)?;
+    let (shape, start, _) = reader.find_records(options.at.as_deref(), &InputLimits::UNLIMITED)?;
+    (file.shape, file.records) = (shape, start);
+    if shape != Shape::Lines {
+        let mut n = 0;
+        file.for_each_object_end(start, |_| n += 1)?;
+        file.check_after_list(options.at.as_deref())?;
+        return Ok(n);
     }
     let threads = thread_count(threads, file.size);
-    let ranges = file.split_lines(file.start, threads)?;
-    let lines = sum(run(&ranges, threads, |range| {
-        if format == Format::Csv {
-            let mut records = RecordCount::new(options.delimiter());
-            file.for_each_chunk(range, |chunk| {
-                records.add(chunk);
-                Ok(())
-            })?;
-            return records.total();
-        }
+    let ranges = file.split_lines(file.start, threads, |pos| file.after_next_newline(pos))?;
+    let counts = run(&ranges, threads, |range| {
         let mut lines = LineCount::default();
         file.for_each_chunk(range, |chunk| {
             lines.add(chunk);
             Ok(())
         })?;
         Ok(lines.total())
-    })?)?;
-    match format {
-        _ if lines == 0 => Err(Error::EmptyFile),
-        Format::Csv => Ok(lines - 1),
-        Format::Ndjson => Ok(lines),
+    })?;
+    match counts.into_iter().sum::<Result<usize>>()? {
+        0 => Err(Error::EmptyFile),
+        lines => Ok(lines),
     }
 }
 
@@ -424,6 +526,8 @@ struct Part {
 struct Piece {
     part: usize,
     range: Range,
+    /// It is known to end with a record. See [`SharedFile::after_next_record`].
+    is_certain: bool,
 }
 
 /// Which columns of a row are looked at.
@@ -441,9 +545,9 @@ enum Need {
 impl Part {
     /// `records`: for JSON, how the records follow each other and where they
     /// start.
-    fn new(mut file: SharedFile, records: Option<(Shape, u64)>, order: Option<Vec<usize>>) -> Result<Part> {
+    fn new(mut file: SharedFile, records: Option<(Shape, u64)>, order: Option<Vec<usize>>, delimiter: u8) -> Result<Part> {
         let start = match records {
-            None => file.after_next_newline(0)?,
+            None => file.end_of_record(Quoting::new(delimiter), file.start)?,
             Some((Shape::Lines, _)) => file.start,
             Some((shape, start)) => {
                 (file.shape, file.records) = (shape, start);
@@ -453,9 +557,11 @@ impl Part {
         Ok(Part { file, start, order })
     }
 
-    fn split(&self, n: usize) -> Result<Vec<Range>> {
-        match self.file.shape {
-            Shape::Lines => self.file.split_lines(self.start, n),
+    /// `csv`: the delimiter, if it is not JSON.
+    fn split(&self, n: usize, csv: Option<u8>) -> Result<Vec<Range>> {
+        match (self.file.shape, csv) {
+            (_, Some(delimiter)) => self.file.split_lines(self.start, n, |pos| self.file.after_next_record(pos, delimiter)),
+            (Shape::Lines, _) => self.file.split_lines(self.start, n, |pos| self.file.after_next_newline(pos)),
             _ => self.file.split_objects(self.start, n),
         }
     }
@@ -484,7 +590,7 @@ impl<'a> Table<'a> {
             None => (None, None),
             Some((header, shape, start)) => (Some(header), Some((shape, start))),
         };
-        let mut parts = vec![Part::new(file, records, None)?];
+        let mut parts = vec![Part::new(file, records, None, options.delimiter())?];
         for next in rest {
             let records = match &json {
                 None => None,
@@ -494,7 +600,7 @@ impl<'a> Table<'a> {
                     Some((shape, start))
                 }
             };
-            parts.push(Part::new(SharedFile::open(&next.path, false)?, records, next.order)?);
+            parts.push(Part::new(SharedFile::open(&next.path, false)?, records, next.order, options.delimiter())?);
         }
         // Without records nothing says which columns exist.
         let no_records = json.as_ref().is_some_and(|h| h.no_records);
@@ -517,9 +623,47 @@ impl<'a> Table<'a> {
         for (i, part) in self.parts.iter().enumerate() {
             // Not more than `n`, because a part is not larger than all of them.
             let share = (n as u128 * u128::from(self.bytes_of(part))).div_ceil(bytes) as usize;
-            pieces.extend(part.split(share.max(1))?.into_iter().map(|range| Piece { part: i, range }));
+            let csv = self.json.is_none().then(|| self.options.delimiter());
+            let piece = |range: Range| Piece { part: i, range, is_certain: csv.is_none() || range.end == part.file.size };
+            pieces.extend(part.split(share.max(1), csv)?.into_iter().map(piece));
         }
         Ok(pieces)
+    }
+
+    /// `pieces[0]` ended inside quotes, with this error. If it was cut there, so
+    /// the next piece does not start with a record: other pieces for the same rows,
+    /// where those of the same file are right.
+    fn recut(&self, pieces: &[Piece], error: Error) -> Result<Vec<Piece>> {
+        let first = pieces[0];
+        if error != Error::UnterminatedQuote || first.is_certain {
+            return Err(error);
+        }
+        let same = pieces.iter().take_while(|p| p.part == first.part).count();
+        let step = pieces[..same].iter().map(|p| p.range.end - p.range.start).max().unwrap_or(1).max(1);
+        let ranges = self.parts[first.part].file.split_records(first.range.start, step, self.options.delimiter())?;
+        let mut new: Vec<Piece> = ranges.into_iter().map(|range| Piece { range, is_certain: true, ..first }).collect();
+        new.extend(&pieces[same..]);
+        Ok(new)
+    }
+
+    /// Runs `read` on all rows, cut into a piece for each thread, and returns the
+    /// results in the order of the rows, or the first error.
+    fn read_all<T: Send>(&self, threads: usize, read: impl Fn(Piece) -> Result<T> + Sync) -> Result<Vec<T>> {
+        let threads = thread_count(threads, self.bytes());
+        let mut pieces = self.pieces(threads)?;
+        let mut all = Vec::new();
+        'cut: loop {
+            for (i, result) in run(&pieces, threads, &read)?.into_iter().enumerate() {
+                match result {
+                    Ok(result) => all.push(result),
+                    Err(e) => {
+                        pieces = self.recut(&pieces[i..], e)?;
+                        continue 'cut;
+                    }
+                }
+            }
+            return Ok(all);
+        }
     }
 
     /// Calls `take` for the rows of `piece` that match the predicates and that
@@ -555,7 +699,7 @@ impl<'a> Table<'a> {
                 Need::Checked(column) | Need::AllAfter(column) => Some(column),
             };
             let mut fields = Fields::default();
-            file.for_each_line(piece.range, |line| {
+            file.for_each_record(piece.range, delimiter, |line| {
                 fields.split(line, delimiter, &InputLimits::UNLIMITED, stop)?;
                 if let Some(order) = order {
                     fields.reorder(order)?;
@@ -604,21 +748,29 @@ impl<'a> Table<'a> {
         let threads = thread_count(threads, bytes);
         // Smaller blocks for a small file, so that every thread has one.
         let n = usize::try_from(bytes.div_ceil(block)).unwrap_or(usize::MAX).max(threads);
-        let pieces = self.pieces(n)?;
-        let mut pieces = &pieces[..];
-        while !pieces.is_empty() {
+        let mut pieces = self.pieces(n)?;
+        let mut done = 0;
+        'cut: while done < pieces.len() {
             // One for each thread, or more of them if they are from small files.
             let mut bytes = 0;
             let fits = |(i, piece): &(usize, &Piece)| {
                 bytes += piece.range.end - piece.range.start;
                 *i < threads || bytes <= block.saturating_mul(threads as u64)
             };
-            let now;
-            (now, pieces) = pieces.split_at(pieces.iter().enumerate().take_while(fits).count());
+            let now = &pieces[done..][..pieces[done..].iter().enumerate().take_while(fits).count()];
             for part in run(now, threads, |piece| read(&state, piece))? {
-                if !merge(&mut state, part?)? {
+                let part = match part {
+                    Ok(part) => part,
+                    Err(e) => {
+                        pieces = self.recut(&pieces[done..], e)?;
+                        done = 0;
+                        continue 'cut;
+                    }
+                };
+                if !merge(&mut state, part)? {
                     return Ok(state);
                 }
+                done += 1;
             }
         }
         self.finish()?;
@@ -659,14 +811,13 @@ pub fn count_rows_where(path: impl AsRef<Path>, options: &QueryOptions, threads:
         None => Need::UpTo(crate::last_column(&options.predicates, [])),
         Some(_) => Need::UpTo(None),
     };
-    let threads = thread_count(threads, table.bytes());
     let count = |piece| {
         table.read(piece, need, 0, |_, _| true, |n, _| {
             *n += 1;
             Ok(())
         })
     };
-    let total = sum(run(&table.pieces(threads)?, threads, count)?)?;
+    let total = table.read_all(threads, count)?.into_iter().sum();
     table.finish()?;
     Ok(total)
 }
@@ -747,14 +898,12 @@ pub fn scan_columns(path: impl AsRef<Path>, options: &QueryOptions, threads: usi
         (None, [_, ..]) => Need::AllAfter(table.last_column([])),
         _ => Need::UpTo(options.stop_after_column),
     };
-    let threads = thread_count(threads, table.bytes());
-    let parts = run(&table.pieces(threads)?, threads, |piece| {
+    let parts = table.read_all(threads, |piece| {
         table.read(piece, need, Columns::new(n_columns), |_, _| true, |out, row| match &options.columns {
             Some(columns) => out.push_fields(columns.iter().map(|&c| row.get(c).unwrap_or_default())),
             None => out.push(row.head(table.visible())),
         })
     })?;
-    let parts = all(parts)?;
     table.finish()?;
     Columns::concat(parts, n_columns)
 }
@@ -991,13 +1140,13 @@ pub fn order_by(
     let table = Table::open(path.as_ref(), options)?;
     let threads = thread_count(threads, table.bytes());
     let need = Need::AllAfter(table.last_column([]));
-    let parts = run(&table.pieces(threads)?, threads, |piece| {
+    let parts = table.read_all(threads, |piece| {
         table.read(piece, need, Unsorted::default(), |_, _| true, |rows, row| {
             rows.push(row.head(table.visible()), row.get(column), column)
         })
     })?;
     let mut rows = Unsorted::default();
-    for part in all(parts)? {
+    for part in parts {
         rows.append(part)?;
     }
     table.finish()?;
@@ -1036,6 +1185,77 @@ mod tests {
                     let want = crate::top_k(&mut q, 1, k, descending).unwrap();
                     assert_eq!(top_k_blocks(&table, 1, k, descending, threads, block).unwrap(), want, "{k} {descending}");
                 }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// With line breaks in quotes, at every place to cut.
+    #[test]
+    fn records_over_several_lines() {
+        let path = std::env::temp_dir().join(format!("scanio_multiline_{}.csv", std::process::id()));
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..150 {
+            let newline = ["\n", "\r\n"][round % 2];
+            let mut text = format!("key,\"the{newline}value\",text{newline}");
+            for i in 0..next(200) {
+                let words = ["plain", "a \"\"b\"\" c", ",", "\n", "\r\n", "\n1,2,3\n", "\n\n", "\"\",\"\"", "long text with nothing in it"];
+                let quoted: String = (0..next(6)).map(|_| words[next(words.len() as u64) as usize]).collect();
+                text += &match next(4) {
+                    0 => format!("k{},{}.1,bare \" quote{newline}", i % 7, next(100)),
+                    1 => format!("\"{quoted}\",{},x{newline}", next(100)),
+                    _ => format!("k{},\"{}\",\"{quoted}\"{newline}", i % 7, next(100)),
+                };
+            }
+            if round % 5 == 4 {
+                text += "k,1,\"no end\n1,2,3\n";
+            } else if round % 3 == 0 {
+                text.truncate(text.len() - newline.len());
+            }
+            std::fs::write(&path, &text).unwrap();
+            let options = QueryOptions { predicates: vec![], ..Default::default() };
+            let open = || Query::open(&path, options.clone()).unwrap();
+            let mut rows = Vec::new();
+            let mut q = open();
+            let read = loop {
+                match q.advance() {
+                    Ok(true) => rows.push(q.row().to_owned_row().unwrap()),
+                    end => break end.map(|_| rows.len()),
+                }
+            };
+            assert_eq!(read, if round % 5 == 4 { Err(Error::UnterminatedQuote) } else { Ok(rows.len()) });
+            assert_eq!(open().count(), read);
+            let groups = |g: Result<Groups>| g.map(|g| format!("{:?}", g.into_entries()));
+            let want = groups(crate::group_by(&mut open(), 0, 1));
+            let top = crate::top_k(&mut open(), 1, 5, true);
+            let table = Table::open(&path, &options).unwrap();
+            for (threads, block) in [(1, 30), (2, 9), (3, 50), (8, 200)] {
+                assert_eq!(groups(group_blocks(&table, 0, 1, threads, block)), want, "{text:?} {threads} {block}");
+                assert_eq!(top_k_blocks(&table, 1, 5, true, threads, block), top, "{text:?}");
+                // `read_all`, whatever the size of the file.
+                let mut pieces = table.pieces(threads * 3).unwrap();
+                let mut n = Ok(0);
+                while let Some(&piece) = pieces.first() {
+                    let mut count = RecordCount::new(b',');
+                    table.parts[0].file.for_each_chunk(piece.range, |chunk| {
+                        count.add(chunk);
+                        Ok(())
+                    }).unwrap();
+                    match count.total().or_else(|e| table.recut(&pieces, e).map(|new| pieces = new).map(|_| usize::MAX)) {
+                        Ok(usize::MAX) => continue,
+                        Ok(more) => n = n.map(|n| n + more),
+                        Err(e) => {
+                            n = Err(e);
+                            break;
+                        }
+                    }
+                    pieces.remove(0);
+                }
+                assert_eq!(n, read, "{text:?}");
             }
         }
         std::fs::remove_file(&path).unwrap();

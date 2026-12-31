@@ -100,8 +100,8 @@ all failures, so its memory use grows with the number of rejected rows.
 
 ## Limits and documentation
 
-Fields are strings unless explicitly converted. CSV multiline quoted records
-are not supported. Nested JSON objects become columns such as `user.id`; lists
+Fields are strings unless explicitly converted. Quoted CSV fields can
+have line breaks. Nested JSON objects become columns such as `user.id`; lists
 stay one column of JSON text. Native calls currently hold the Python GIL.
 
 - [API and examples](https://github.com/melihbirim/libscanio#readme)
