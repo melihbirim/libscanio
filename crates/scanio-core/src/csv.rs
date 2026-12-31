@@ -9,6 +9,7 @@ use memchr::{memchr, memchr3};
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
 use crate::memory::{push, reserve};
+use crate::quoting::Quoting;
 use crate::row::{Row, Span};
 
 /// Reusable buffers for one record's fields.
@@ -82,6 +83,9 @@ impl Fields {
 
     #[inline(never)]
     fn check_fields(&mut self, line: &[u8], pos: usize, delimiter: u8) -> Result<()> {
+        if delimiter != b'"' {
+            return if Quoting::new(delimiter).is_open_after(&line[pos..]) { Err(Error::UnterminatedQuote) } else { Ok(()) };
+        }
         let unescaped = self.unescaped.len();
         self.each_field(line, pos, delimiter, &InputLimits::UNLIMITED, |_, _, _| Ok(true))?;
         self.unescaped.truncate(unescaped);
@@ -103,19 +107,48 @@ impl Fields {
         let mut delimiters = Delimiters::new(line, pos, delimiter);
         let mut count = 0;
         loop {
+            if line.get(pos) == Some(&b'"') {
+                return self.each_field_with_quotes(line, pos, count, delimiter, limits, take);
+            }
             limits.check_field(count)?;
             count += 1;
-            let (span, next) = if line.get(pos) == Some(&b'"') {
-                let (span, next) = self.quoted(line, pos + 1, delimiter)?;
-                if let Some(next) = next {
-                    delimiters.skip_to(next);
-                }
-                (span, next)
-            } else {
-                match delimiters.next() {
-                    Some(end) => (Span::line(pos, end), Some(end + 1)),
+            let (span, next) = match delimiters.next() {
+                Some(end) => (Span::line(pos, end), Some(end + 1)),
+                None => (Span::line(pos, line.len()), None),
+            };
+            let go_on = take(&mut self.spans, count, span)?;
+            match next {
+                Some(next) if go_on => pos = next,
+                next => return Ok(next),
+            }
+        }
+    }
+
+    /// Like `each_field`, from a quoted field on. `count`: the fields before `pos`.
+    #[inline(never)]
+    fn each_field_with_quotes(
+        &mut self,
+        line: &[u8],
+        mut pos: usize,
+        mut count: usize,
+        delimiter: u8,
+        limits: &InputLimits,
+        mut take: impl FnMut(&mut Vec<Span>, usize, Span) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        let mut delimiters = Unquoted::new(line, pos, delimiter);
+        loop {
+            limits.check_field(count)?;
+            count += 1;
+            let quoted = line.get(pos) == Some(&b'"');
+            let (span, next) = match delimiters.next() {
+                Some(end) if !quoted => (Span::line(pos, end), Some(end + 1)),
+                Some(end) if delimiters.is_plain(pos, end) => (Span::line(pos + 1, end - 1), Some(end + 1)),
+                Some(end) => (self.quoted(line, pos + 1, delimiter)?.0, Some(end + 1)),
+                None if quoted => self.quoted(line, pos + 1, delimiter)?,
+                None => match memchr(delimiter, &line[pos..]) {
+                    Some(n) => (Span::line(pos, pos + n), Some(pos + n + 1)),
                     None => (Span::line(pos, line.len()), None),
-                }
+                },
             };
             let go_on = take(&mut self.spans, count, span)?;
             match next {
@@ -172,7 +205,7 @@ impl<'a> Delimiters<'a> {
     #[inline(always)]
     fn new(line: &'a [u8], from: usize, delimiter: u8) -> Self {
         let mut d = Delimiters { line, delimiter, block: from, found: 0, next_block: from };
-        // After a quote it is too early to look: `skip_to` comes first.
+        // A line that starts with a quote is not for this.
         if line.get(from).is_some_and(|b| *b != b'"') {
             d.found = find_in_block(line, from, delimiter);
             d.next_block += BLOCK;
@@ -194,17 +227,73 @@ impl<'a> Delimiters<'a> {
         self.found &= self.found - 1;
         Some(pos)
     }
+}
 
-    /// Leaves out the delimiters before `pos`, which is not before the last one
-    /// returned.
+/// The positions of the delimiters in a line that are not in quotes.
+struct Unquoted<'a> {
+    line: &'a [u8],
+    delimiter: u8,
+    block: usize,
+    /// Like in [`Delimiters`].
+    found: u64,
+    next_block: usize,
+    /// All bits are set if the next block starts inside quotes.
+    inside: u64,
+    /// 1 if a quote at the start of the next block may open a field.
+    may_open: u64,
+    /// Whether the last block ended with a quote.
+    quote_before: u64,
+    /// Whether two quotes in a row were found.
+    doubled: bool,
+}
+
+impl<'a> Unquoted<'a> {
+    /// `from` is the start of a field.
     #[inline(always)]
-    fn skip_to(&mut self, pos: usize) {
-        if pos < self.next_block {
-            self.found &= u64::MAX << (pos - self.block);
-        } else {
-            self.found = 0;
-            self.next_block = pos;
+    fn new(line: &'a [u8], from: usize, delimiter: u8) -> Self {
+        // This does not know a quote as the delimiter: then it finds nothing.
+        let next_block = if delimiter == b'"' { usize::MAX } else { from };
+        Unquoted { line, delimiter, block: from, found: 0, next_block, inside: 0, may_open: 1, quote_before: 0, doubled: false }
+    }
+
+    /// `None`: there are no more, or there is a quote where a quoted field cannot
+    /// start. Then nothing more is found.
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        while self.found == 0 {
+            if self.next_block >= self.line.len() {
+                return None;
+            }
+            self.block = self.next_block;
+            self.next_block += BLOCK;
+            let quotes = find_in_block(self.line, self.block, b'"');
+            let delimiters = find_in_block(self.line, self.block, self.delimiter);
+            // Every quote opens or closes. A doubled one does both.
+            let mut inside = quotes;
+            for shift in [1, 2, 4, 8, 16, 32] {
+                inside ^= inside << shift;
+            }
+            inside ^= self.inside;
+            let may_open = (delimiters | quotes) & !inside;
+            if quotes & inside & !(may_open << 1 | self.may_open) != 0 {
+                self.next_block = usize::MAX;
+                return None;
+            }
+            self.doubled |= quotes & (quotes << 1 | self.quote_before) != 0;
+            self.quote_before = quotes >> (BLOCK - 1);
+            self.inside = 0u64.wrapping_sub(inside >> (BLOCK - 1));
+            self.may_open = may_open >> (BLOCK - 1);
+            self.found = delimiters & !inside;
         }
+        let pos = self.block + self.found.trailing_zeros() as usize;
+        self.found &= self.found - 1;
+        Some(pos)
+    }
+
+    /// Whether a quoted field is what stands between its first and last byte.
+    #[inline(always)]
+    fn is_plain(&self, start: usize, end: usize) -> bool {
+        end - start >= 2 && self.line[end - 1] == b'"' && !(self.doubled && memchr(b'"', &self.line[start + 1..end - 1]).is_some())
     }
 }
 
@@ -311,12 +400,57 @@ mod tests {
                     let mut d = Delimiters::new(&line, from, b',');
                     let want: Vec<usize> = (from..len).filter(|i| i % step == 0).collect();
                     assert_eq!(std::iter::from_fn(|| d.next()).collect::<Vec<_>>(), want, "{len} {step} {from}");
-                    for to in [from, from + 1, from + 63, from + 64, from + 90] {
-                        let mut d = Delimiters::new(&line, from, b',');
-                        d.skip_to(to);
-                        let want: Vec<usize> = (to..len).filter(|i| i % step == 0).collect();
-                        assert_eq!(std::iter::from_fn(|| d.next()).collect::<Vec<_>>(), want, "{len} {step} {from} {to}");
+                }
+            }
+        }
+    }
+
+    /// One byte after the other.
+    fn slowly(line: &str) -> Result<Vec<String>> {
+        let mut fields = vec![];
+        let mut rest = line.chars().peekable();
+        loop {
+            let mut field = String::new();
+            if rest.next_if_eq(&'"').is_some() {
+                loop {
+                    match rest.next().ok_or(Error::UnterminatedQuote)? {
+                        '"' if rest.next_if_eq(&'"').is_none() => break,
+                        c => field.push(c),
                     }
+                }
+                while rest.next_if(|c| *c != ',').is_some() {}
+            } else {
+                field.extend(std::iter::from_fn(|| rest.next_if(|c| *c != ',')));
+            }
+            fields.push(field);
+            if rest.next().is_none() {
+                return Ok(fields);
+            }
+        }
+    }
+
+    #[test]
+    fn quotes_in_every_place() {
+        let mut fields = Fields::default();
+        let before = ["", ",", "\"\",", "\"a,\"\"\","].map(String::from).into_iter();
+        // The start of the next block at every place.
+        let before = before.chain((52..66).flat_map(|n| [format!("{},", "x".repeat(n)), format!("\"{}\",", ",".repeat(n)), format!("a,\"{}", "x".repeat(n))]));
+        for before in before {
+            for n in 0..3usize.pow(7) {
+                let mut digits = n;
+                let line = before.clone() + &String::from_iter((0..7).map(|_| (['a', ',', '"'][digits % 3], digits /= 3).0));
+                let want = slowly(&line);
+                for stop in [None, Some(0), Some(1), Some(3)] {
+                    let got = fields.split(line.as_bytes(), b',', &InputLimits::UNLIMITED, stop);
+                    let strings = |f: &Fields| f.row(line.as_bytes()).iter().map(|b| String::from_utf8(b.to_vec()).unwrap()).collect::<Vec<_>>();
+                    let Ok(want) = &want else {
+                        assert_eq!(got, Err(Error::UnterminatedQuote), "{line} {stop:?}");
+                        continue;
+                    };
+                    assert_eq!(got, Ok(()), "{line} {stop:?}");
+                    assert_eq!(strings(&fields), want[..want.len().min(stop.map_or(99, |s| s + 1))], "{line} {stop:?}");
+                    fields.split_rest(line.as_bytes(), b',').unwrap();
+                    assert_eq!(strings(&fields), *want, "{line} {stop:?}");
                 }
             }
         }
