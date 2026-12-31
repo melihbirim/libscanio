@@ -10,7 +10,7 @@ whose answers differ gets no numbers.
 
 The count of all rows on CSV was measured again on a 2.10 GHz Xeon, for all engines,
 after `libscanio` began to look at quotes there: a line break inside quotes does not
-end a row. That made it slower. On 20M rows Polars is faster now.
+end a row. That takes a little longer than counting line breaks.
 The tables with Parquet copies below still have the count from before.
 
 ## Same CSV, 1M rows, 425 MB
@@ -23,7 +23,7 @@ The tables with Parquet copies below still have the count from before.
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.037 s** | 0.320 s | 0.047 s | 0.864 s | 0.707 s | 1st |
+| count of all rows | **0.031 s** | 0.316 s | 0.043 s | 0.869 s | 0.752 s | 1st |
 | count where rate_code_id = 6 | **0.048 s** | 0.283 s | 0.179 s | 0.907 s | 0.546 s | 1st |
 | count where trip_distance > 5 | **0.055 s** | 0.305 s | 0.186 s | 0.937 s | 0.500 s | 1st |
 | all columns where rate_code_id = 6 | **0.036 s** | 0.565 s | 0.405 s | 1.6 s | 8.0 s | 1st |
@@ -37,13 +37,13 @@ The tables with Parquet copies below still have the count from before.
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
-| 1st places | 6 of 7 | 0 of 7 | 1 of 7 | 0 of 7 | 0 of 5 |
-| average place | 1.1 | 3.0 | 1.9 | 4.7 | 4.0 |
+| 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 5 |
+| average place | 1.0 | 3.0 | 2.0 | 4.7 | 4.0 |
 | peak memory | 25–572 MB | 362–819 MB | 498–8,201 MB | 181–781 MB | 354–2,077 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | 0.687 s | 5.3 s | **0.511 s** | 16.6 s | 15.5 s | 2nd |
+| count of all rows | **0.542 s** | 5.8 s | 0.623 s | 17.6 s | 16.5 s | 1st |
 | count where rate_code_id = 6 | **0.726 s** | 5.0 s | 2.5 s | 18.0 s | 10.6 s | 1st |
 | count where trip_distance > 5 | **0.817 s** | 5.1 s | 2.8 s | 18.3 s | 9.6 s | 1st |
 | all columns where rate_code_id = 6 | **0.567 s** | 9.1 s | 8.7 s | 32.7 s | out of memory | 1st |
@@ -100,7 +100,7 @@ CSV, 425 MB:
 
 | question | scanio | qsv | qsv with index | DuckDB |
 |---|---|---|---|---|
-| count rows | 0.035 s | 0.624 s | **0.010 s** | 0.466 s |
+| count rows | 0.030 s | 0.624 s | **0.010 s** | 0.466 s |
 | first 10 rows | **0.003 s** | 0.541 s | 0.010 s | 0.215 s |
 | count where total_amount > 50 | **0.066 s** | – | – | 0.423 s |
 | 2 columns where cab_type = green | **0.167 s** | 0.614 s | 0.752 s | 0.441 s |
