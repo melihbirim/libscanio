@@ -438,14 +438,14 @@ def big_file_checks(d):
     lines = "".join(json.dumps(dict(zip(["id", "text", "n"], row))) + "\n" for row in rows)
     for name, good, bad in [("big.csv", text.getvalue(), '7,"no end\n'), ("big.ndjson", lines, '{"id":}\n')]:
         path = d / name
-        path.write_text(good, newline="")
+        path.write_text(good, newline="", encoding="utf-8")
         for args in [[], ["--columns", "n,text"], ["--where", "n < 5"], ["--format", "ndjson"], ["--format", "ndjson", "--no-header", "--where", "n = 3"], ["--no-header"]]:
             got = run(path, *args)
             check(f"{name} {args}", got, run("-", *args, stdin=good.encode()))
             if not args:
                 want = [["id", "text", "n"], *([str(v) for v in row] for row in rows)]
                 check(f"{name} is what it was", list(csv.reader(io.StringIO(got[1], newline=""))) == want, True)
-        path.write_text(good + bad + ("" if name == "big.csv" else good), newline="")
+        path.write_text(good + bad + ("" if name == "big.csv" else good), newline="", encoding="utf-8")
         got = run(path)
         check(f"{name} with a mistake", (got[0], got[1]), (1, run("-", stdin=good.encode())[1]))
 
