@@ -243,7 +243,13 @@ pub(crate) fn equal_bytes(block: &[u8; BLOCK], byte: u8) -> u64 {
 
 /// Appends `field`, quoted if a reader would otherwise split it differently.
 pub fn write_field(out: &mut Vec<u8>, field: &[u8], delimiter: u8) {
-    if memchr3(b'"', b'\r', b'\n', field).is_none() && memchr(delimiter, field).is_none() {
+    // For a short field, starting a search takes longer than looking at each byte.
+    let plain = if field.len() < 32 {
+        !field.iter().fold(false, |found, &c| found | (c == b'"') | (c == b'\r') | (c == b'\n') | (c == delimiter))
+    } else {
+        memchr3(b'"', b'\r', b'\n', field).is_none() && memchr(delimiter, field).is_none()
+    };
+    if plain {
         out.extend_from_slice(field);
         return;
     }

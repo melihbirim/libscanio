@@ -103,7 +103,7 @@ CSV, 425 MB:
 | count rows | 0.030 s | 0.624 s | **0.010 s** | 0.466 s |
 | first 10 rows | **0.003 s** | 0.541 s | 0.010 s | 0.215 s |
 | count where total_amount > 50 | **0.066 s** | – | – | 0.423 s |
-| 2 columns where cab_type = green | **0.167 s** | 0.614 s | 0.752 s | 0.441 s |
+| 2 columns where cab_type = green | **0.087 s** | 0.614 s | 0.752 s | 0.441 s |
 | how often each pickup_ntaname occurs | **0.090 s** | 1.4 s | 0.282 s | 0.459 s |
 | average total_amount by cab_type | **0.090 s** | – | – | 0.468 s |
 | statistics of all 51 columns | **0.770 s** | 3.2 s | 0.827 s | 2.0 s |
@@ -115,7 +115,7 @@ NDJSON, 1.4 GB:
 | count rows | **0.056 s** | 16.0 s | 0.588 s |
 | first 10 rows | **0.003 s** | 0.006 s | 0.271 s |
 | count where total_amount > 50 | **0.246 s** | 17.2 s | 0.616 s |
-| 2 columns where cab_type = green | 0.942 s | 17.8 s | **0.749 s** |
+| 2 columns where cab_type = green | **0.265 s** | 17.8 s | 0.655 s |
 | how often each pickup_ntaname occurs | **0.296 s** | 20.9 s | 0.636 s |
 | average total_amount by cab_type | **0.297 s** | 18.8 s | 0.704 s |
 | statistics of all 51 columns | **1.1 s** | – | 1.6 s |

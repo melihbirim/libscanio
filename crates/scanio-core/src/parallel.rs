@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use memchr::memchr;
@@ -30,7 +30,7 @@ use crate::quoting::{Quoting, RecordCount, MAX_MULTILINE};
 use crate::reader::{
     is_blank, open_file, without_cr, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
 };
-use crate::row::{OwnedRow, Row};
+use crate::row::{OwnedRow, Row, Span};
 use crate::stats::{self, ColumnStats};
 use crate::validate::{CheckOptions, Checked, Checker};
 
@@ -777,6 +777,112 @@ impl<'a> Table<'a> {
         Ok(state)
     }
 
+    /// See [`write_rows`].
+    fn write_blocks(
+        &self,
+        threads: usize,
+        block: u64,
+        write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()> + Sync,
+        mut visit: impl FnMut(&[u8]) -> bool + Send,
+    ) -> Result<()> {
+        // Not cut yet, so that this does not take long. `is_certain` is set if it is.
+        let mut pieces = Vec::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            let mut start = part.start;
+            while start < part.file.size {
+                let end = start.saturating_add(block).min(part.file.size);
+                push(&mut pieces, Piece { part: i, range: Range { start, end }, is_certain: false })?;
+                start = end;
+            }
+        }
+        loop {
+            let turn = Mutex::new(Turn { piece: 0, end: None, visit: &mut visit });
+            let (changed, next) = (Condvar::new(), AtomicUsize::new(0));
+            let worker = || {
+                let _guard = EndOnPanic(&turn, &changed);
+                let (mut out, mut projected) = (Vec::new(), Vec::new());
+                while let Some((i, &piece)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, pieces.get(i)?))) {
+                    out.clear();
+                    let mut range = piece.range;
+                    let result = self.cut(piece).and_then(|cut| {
+                        range = cut.range;
+                        // The guess about the end was wrong.
+                        if range.end < range.start {
+                            return Err(Error::UnterminatedQuote);
+                        }
+                        self.write_piece(cut, &mut out, &mut projected, &write)
+                    });
+                    let mut now = turn.lock().unwrap_or_else(PoisonError::into_inner);
+                    while now.piece != i && now.end.is_none() {
+                        now = changed.wait(now).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if now.end.is_some() {
+                        return;
+                    }
+                    let is_certain = piece.is_certain || range.end == self.parts[piece.part].file.size;
+                    if result == Err(Error::UnterminatedQuote) && !is_certain {
+                        now.end = Some(End::Recut(i, Range { end: range.end.max(range.start), ..range }));
+                    } else if !out.is_empty() && !(now.visit)(&out) {
+                        now.end = Some(End::Done(Ok(())));
+                    } else if result.is_err() {
+                        now.end = Some(End::Done(result));
+                    }
+                    now.piece += 1;
+                    drop(now);
+                    changed.notify_all();
+                }
+            };
+            thread::scope(|scope| {
+                let workers: Vec<_> = (1..threads.min(pieces.len())).map_while(|_| thread::Builder::new().spawn_scoped(scope, worker).ok()).collect();
+                THREADS_STARTED.fetch_add(workers.len(), Ordering::Relaxed);
+                worker();
+                // Not a panic of this thread too.
+                workers.into_iter().for_each(|worker| drop(worker.join()));
+            });
+            match turn.into_inner().unwrap_or_else(PoisonError::into_inner).end {
+                None => return self.finish(),
+                Some(End::Done(result)) => return result,
+                Some(End::Recut(i, range)) => {
+                    pieces[i].range = range;
+                    pieces = self.recut(&pieces[i..], Error::UnterminatedQuote)?;
+                }
+            }
+        }
+    }
+
+    /// `piece` with its ends moved to where records start. If a guess about that was
+    /// wrong, the end may be before the start.
+    fn cut(&self, piece: Piece) -> Result<Piece> {
+        if piece.is_certain {
+            return Ok(piece);
+        }
+        let Part { file, start, .. } = &self.parts[piece.part];
+        let cut = |pos: u64| match &self.json {
+            _ if pos == *start || pos == file.size => Ok(pos),
+            None => file.after_next_record(pos, self.options.delimiter()),
+            Some(_) => file.after_next_newline(pos),
+        };
+        Ok(Piece { range: Range { start: cut(piece.range.start)?, end: cut(piece.range.end)? }, ..piece })
+    }
+
+    fn write_piece(
+        &self,
+        piece: Piece,
+        out: &mut Vec<u8>,
+        projected: &mut Vec<Span>,
+        write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let need = match (&self.options.columns, &self.options.predicates[..]) {
+            (None, [_, ..]) => Need::AllAfter(self.last_column([])),
+            _ => Need::UpTo(self.options.stop_after_column),
+        };
+        self.read(piece, need, (out, projected), |_, _| true, |(out, projected), row| match &self.options.columns {
+            Some(columns) => write(out, row.project(columns, projected)?),
+            None => write(out, row.head(self.visible())),
+        })?;
+        Ok(())
+    }
+
     /// After the last row: an extra column that no row had does not exist.
     fn finish(&self) -> Result<()> {
         for part in &self.parts {
@@ -955,6 +1061,64 @@ pub(crate) fn check(
     table.read_blocks(threads, block, (), read, |_, checked| visit(checked))?;
     Ok(true)
 }
+
+/// What the workers of [`Table::write_blocks`] share. Each waits for its turn.
+struct Turn<V> {
+    /// The piece whose output is next.
+    piece: usize,
+    end: Option<End>,
+    visit: V,
+}
+
+enum End {
+    Done(Result<()>),
+    /// This piece was cut inside quotes. It starts and was to end here.
+    Recut(usize, Range),
+}
+
+/// Lets the other workers end if this one panics, instead of waiting for it.
+struct EndOnPanic<'a, V>(&'a Mutex<Turn<V>>, &'a Condvar);
+
+impl<V> Drop for EndOnPanic<'_, V> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut turn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            turn.end = Some(End::Done(Err(Error::Unexpected)));
+            self.1.notify_all();
+        }
+    }
+}
+
+/// Turns the matching rows of a file into bytes with `write`, on several threads.
+/// `visit` gets the bytes in the order of the rows and returns whether to go on. It
+/// is called for all rows before an error.
+///
+/// Memory depends on `threads` and on how long the rows are, not on the file.
+///
+/// Returns `false` without a call if the file is better read with a [`Query`]: if it
+/// is small, a JSON list or a JSON object over several lines, or if there is a limit.
+/// `chunk_size` is not used.
+pub fn write_rows(
+    path: impl AsRef<Path>,
+    options: &QueryOptions,
+    threads: usize,
+    write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()> + Sync,
+    visit: impl FnMut(&[u8]) -> bool + Send,
+) -> Result<bool> {
+    if options.limit.is_some() || options.limits != InputLimits::UNLIMITED {
+        return Ok(false);
+    }
+    let table = Table::open(path.as_ref(), options)?;
+    let threads = thread_count(threads, table.bytes());
+    if threads == 1 || (table.json.is_some() && table.parts.iter().any(|p| p.file.shape != Shape::Lines)) {
+        return Ok(false);
+    }
+    table.write_blocks(threads, WRITE_BLOCK, write, visit)?;
+    Ok(true)
+}
+
+/// How much of the input a worker of [`write_rows`] turns into output at once.
+const WRITE_BLOCK: u64 = 1024 * 1024;
 
 /// How much one worker reads before its results are merged.
 const BLOCK: u64 = 8 * 1024 * 1024;
@@ -1236,6 +1400,14 @@ mod tests {
             for (threads, block) in [(1, 30), (2, 9), (3, 50), (8, 200)] {
                 assert_eq!(groups(group_blocks(&table, 0, 1, threads, block)), want, "{text:?} {threads} {block}");
                 assert_eq!(top_k_blocks(&table, 1, 5, true, threads, block), top, "{text:?}");
+                let mut written = Vec::new();
+                let write = |out: &mut Vec<u8>, row: Row<'_>| append(out, format!("{:?}\n", row.to_owned_row()?).as_bytes());
+                let end = table.write_blocks(threads, block, write, |bytes| {
+                    written.extend_from_slice(bytes);
+                    true
+                });
+                assert_eq!(end.map(|()| rows.len()), read, "{text:?} {threads} {block}");
+                assert_eq!(String::from_utf8_lossy(&written), rows.iter().map(|r| format!("{r:?}\n")).collect::<String>(), "{text:?} {threads} {block}");
                 // `read_all`, whatever the size of the file.
                 let mut pieces = table.pieces(threads * 3).unwrap();
                 let mut n = Ok(0);

@@ -20,17 +20,62 @@ const GAP: usize = 2;
 /// Buffered standard output.
 pub struct Output {
     pending: Vec<u8>,
-    format: OutputFormat,
+    lines: Lines,
     header: bool,
     names: Vec<Vec<u8>>,
-    /// Which columns are JSON numbers and not strings.
-    numbers: Vec<bool>,
     max_rows: usize,
     rows: usize,
     started: bool,
     /// Whether there are rows that `max_rows` left out.
     pub more: bool,
     table: Table,
+}
+
+/// Rows as CSV or NDJSON.
+pub struct Lines {
+    format: OutputFormat,
+    /// Each column's name in JSON, with the colon.
+    keys: Vec<Vec<u8>>,
+    /// Which columns are JSON numbers and not strings.
+    numbers: Vec<bool>,
+}
+
+impl Lines {
+    pub fn write<'a>(&self, out: &mut Vec<u8>, fields: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Result<()> {
+        if self.format == OutputFormat::Csv {
+            reserve_csv(out, fields.clone())?;
+            write_csv(out, fields);
+            return Ok(());
+        }
+        reserve_json(out, fields.clone(), 0)?;
+        out.push(b'{');
+        for (i, field) in fields.enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            match self.keys.get(i) {
+                Some(key) => out.extend(key),
+                None => out.extend(format!("\"col{i}\":").bytes()),
+            }
+            match self.numbers.get(i) {
+                Some(true) if field.is_empty() => out.extend(b"null"),
+                Some(true) => out.extend(field),
+                _ => write_json_string(out, field),
+            }
+        }
+        out.extend(b"}\n");
+        Ok(())
+    }
+}
+
+fn write_csv<'a>(out: &mut Vec<u8>, fields: impl Iterator<Item = &'a [u8]>) {
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_field(out, field, b',');
+    }
+    out.push(b'\n');
 }
 
 #[derive(Default)]
@@ -53,10 +98,9 @@ impl Output {
     pub fn new(format: OutputFormat, header: bool) -> Output {
         Output {
             pending: Vec::with_capacity(Self::BUFFER),
-            format,
+            lines: Lines { format, keys: Vec::new(), numbers: Vec::new() },
             header,
             names: Vec::new(),
-            numbers: Vec::new(),
             max_rows: if format == OutputFormat::Table { TABLE_ROWS } else { usize::MAX },
             rows: 0,
             started: false,
@@ -77,30 +121,27 @@ impl Output {
 
     /// The columns of the rows that follow.
     pub fn start(&mut self, names: Vec<Vec<u8>>, numbers: Vec<bool>) {
-        if self.header && self.format == OutputFormat::Csv {
-            self.csv(names.iter().map(Vec::as_slice));
+        if self.header && self.lines.format == OutputFormat::Csv {
+            write_csv(&mut self.pending, names.iter().map(Vec::as_slice));
         }
         self.started = true;
+        let key = |name: &Vec<u8>| {
+            let mut key = Vec::new();
+            write_json_string(&mut key, name);
+            key.push(b':');
+            key
+        };
+        self.lines.keys = names.iter().map(key).collect();
         self.names = names;
-        self.numbers = numbers;
+        self.lines.numbers = numbers;
     }
 
     pub fn set_numbers(&mut self, numbers: Vec<bool>) {
-        self.numbers = numbers;
+        self.lines.numbers = numbers;
     }
 
     pub fn is_table(&self) -> bool {
-        self.format == OutputFormat::Table
-    }
-
-    fn csv<'a>(&mut self, fields: impl Iterator<Item = &'a [u8]>) {
-        for (i, field) in fields.enumerate() {
-            if i > 0 {
-                self.pending.push(b',');
-            }
-            write_field(&mut self.pending, field, b',');
-        }
-        self.pending.push(b'\n');
+        self.lines.format == OutputFormat::Table
     }
 
     /// Returns whether to go on.
@@ -118,32 +159,8 @@ impl Output {
     }
 
     fn write_row<'a>(&mut self, fields: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Result<()> {
-        match self.format {
-            OutputFormat::Csv => {
-                reserve_csv(&mut self.pending, fields.clone())?;
-                self.csv(fields);
-            }
-            OutputFormat::Ndjson => {
-                let out = &mut self.pending;
-                reserve_json(out, fields.clone(), 0)?;
-                out.push(b'{');
-                for (i, field) in fields.enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    match self.names.get(i) {
-                        Some(name) => write_json_string(out, name),
-                        None => out.extend(format!("\"col{i}\"").bytes()),
-                    }
-                    out.push(b':');
-                    match self.numbers.get(i) {
-                        Some(true) if field.is_empty() => out.extend(b"null"),
-                        Some(true) => out.extend(field),
-                        _ => write_json_string(out, field),
-                    }
-                }
-                out.extend(b"}\n");
-            }
+        match self.lines.format {
+            OutputFormat::Csv | OutputFormat::Ndjson => self.lines.write(&mut self.pending, fields)?,
             OutputFormat::Table => {
                 self.table.waiting.push(fields.map(cell).collect());
                 if !self.table.columns.is_empty() || self.table.waiting.len() == MEASURED_ROWS {
@@ -209,14 +226,14 @@ impl Output {
     }
 
     pub fn flush(&mut self) -> std::result::Result<(), Failure> {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(&self.pending).and_then(|()| stdout.flush()).map_err(|e| match e.kind() {
-            // The reader, such as `head`, has what it wants.
-            io::ErrorKind::BrokenPipe => Failure { message: Vec::new(), code: 0 },
-            _ => Failure { message: b"error: WriteFailed\n".to_vec(), code: 1 },
-        })?;
+        write_out(&self.pending)?;
         self.pending.clear();
         Ok(())
+    }
+
+    /// For rows that are not in a table and are written with [`write_out`].
+    pub fn lines(&self) -> &Lines {
+        &self.lines
     }
 
     /// Writes what is left. Returns what the table leaves out, for a person.
@@ -239,6 +256,15 @@ impl Output {
         }
         Ok((!left_out.is_empty()).then(|| left_out.join(", ")))
     }
+}
+
+pub fn write_out(bytes: &[u8]) -> std::result::Result<(), Failure> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(bytes).and_then(|()| stdout.flush()).map_err(|e| match e.kind() {
+        // The reader, such as `head`, has what it wants.
+        io::ErrorKind::BrokenPipe => Failure { message: Vec::new(), code: 0 },
+        _ => Failure { message: b"error: WriteFailed\n".to_vec(), code: 1 },
+    })
 }
 
 /// `None` if the output is not a terminal.

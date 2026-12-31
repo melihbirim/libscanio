@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use args::{Args, Command, OutputFormat, ValidateOutput, USAGE};
-use output::Output;
+use output::{write_out, Output};
 use scanio_core::{
     describe_error, find_json_mistake, last_column, parallel, parse_where, path_from_bytes, write_float, write_integer,
     ColumnNames, Error, Format, Mistake, OwnedRow, Query, QueryOptions, Validator, MAX_KEYS,
@@ -269,12 +269,29 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
     }
     options.extra_columns = input.names.extra();
     options.format = Some(input.format);
-    let (query, is_pipe) = match input.source {
-        Source::File(path) => (Query::open(path, options), false),
-        Source::Pipe(q) => (q.configure(options), true),
+    let (query, file) = match input.source {
+        Source::File(path) => (Query::open(&path, options.clone()), Some(path)),
+        Source::Pipe(q) => (q.configure(options.clone()), None),
     };
     let mut q = query.map_err(|e| fail_open(args, e, None))?;
     out.start(q.names().into_iter().map(<[u8]>::to_vec).collect(), Vec::new());
+    let is_pipe = file.is_none();
+    if let (Some(path), None, false) = (file, args.limit, out.is_table()) {
+        // The line with the names comes with the first rows.
+        let mut names = std::mem::take(out.raw());
+        let mut written = Ok(());
+        let visit = |bytes: &[u8]| {
+            written = if names.is_empty() { Ok(()) } else { write_out(&names) }.and_then(|()| write_out(bytes));
+            names.clear();
+            written.is_ok()
+        };
+        let done = parallel::write_rows(path, &options, 0, |to, row| out.lines().write(to, row.iter()), visit);
+        written?;
+        *out.raw() = names;
+        if done.map_err(|e| fail_scan(args, "scan", e, q.extra_columns(), None))? {
+            return Ok(());
+        }
+    }
     let mut any = false;
     loop {
         // Before waiting for more input, show what there is.

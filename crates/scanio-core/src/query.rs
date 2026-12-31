@@ -8,7 +8,6 @@ use crate::error::{Error, Result};
 use crate::files::Files;
 use crate::limits::InputLimits;
 use crate::json::JsonHeader;
-use crate::memory::reserve;
 use crate::mistake::Mistake;
 use crate::ndjson::{NdjsonOptions, NdjsonScanner};
 use crate::number::parse_numeric;
@@ -354,10 +353,7 @@ impl Query {
             }
             self.returned += 1;
             if let Some(columns) = &self.columns {
-                let (_, _, spans) = row.parts();
-                self.projected.clear();
-                reserve(&mut self.projected, columns.len())?;
-                self.projected.extend(columns.iter().map(|&c| spans.get(c).copied().unwrap_or(Span::EMPTY)));
+                row.project(columns, &mut self.projected)?;
             }
             return Ok(true);
         }

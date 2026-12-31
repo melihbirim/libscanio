@@ -2,8 +2,10 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{in_every_format, strings, TempFile};
-use scanio_core::{group_by, parallel, Error, Op, Predicate, Query, QueryOptions};
+use scanio_core::{group_by, parallel, Error, Op, Predicate, Query, QueryOptions, Result, Row};
 
 const THREADS: [usize; 5] = [0, 1, 2, 3, 8];
 
@@ -152,7 +154,7 @@ fn what_stands_around_the_rows() {
 }
 
 /// Every function, with every number of threads, gives `want` rows or this error.
-fn everywhere(suffix: &str, text: &str, extra: &str, want: Result<usize, Error>) {
+fn everywhere(suffix: &str, text: &str, extra: &str, want: Result<usize>) {
     let file = TempFile::new(suffix, text);
     let start = &text[..text.len().min(40)];
     let options = || match suffix {
@@ -366,4 +368,97 @@ fn errors() {
     let any = [Predicate::new(1, Op::Eq, "x")];
     assert_eq!(parallel::count_rows_where(&torn, &filter(&any, false), 1), Err(Error::UnterminatedQuote));
     assert_eq!(parallel::scan_columns(&torn, &filter(&[], false), 1).err(), Some(Error::UnterminatedQuote));
+}
+
+/// The rows as text, how reading ended, and whether [`parallel::write_rows`] did it.
+fn written(path: &Path, options: &QueryOptions, threads: usize, most: usize) -> (String, Result<bool>) {
+    let mut text = Vec::new();
+    let write = |out: &mut Vec<u8>, row: Row<'_>| {
+        out.extend(row.iter().flat_map(|f| [f, &b"|"[..]].concat()));
+        out.push(b'\n');
+        Ok(())
+    };
+    let end = parallel::write_rows(path, options, threads, write, |bytes| {
+        text.extend_from_slice(bytes);
+        text.len() < most
+    });
+    (String::from_utf8(text).unwrap(), end)
+}
+
+fn read(path: &Path, options: &QueryOptions) -> (String, Result<bool>) {
+    let mut q = Query::open(path, options.clone()).unwrap();
+    let mut text = String::new();
+    loop {
+        match q.advance() {
+            Ok(false) => return (text, Ok(true)),
+            Err(e) => return (text, Err(e)),
+            Ok(true) => {
+                text.extend(q.row().iter().map(|f| std::str::from_utf8(f).unwrap().to_owned() + "|"));
+                text.push('\n');
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_are_written_in_order() {
+    // Large enough for several blocks.
+    let n = 120_000;
+    let csv = |i: usize| format!("{i},\"text {}\",{}\n", if i.is_multiple_of(7) { "\n\"\"" } else { "," }, i % 10);
+    let json = |i: usize| format!("{{\"id\":{i},\"text\":\"\\u00e9 {i}\"{}}}\n", if i == n / 2 { ",\"rare\":1" } else { "" });
+    let rows = |row: &dyn Fn(usize) -> String| (0..n).map(row).collect::<String>();
+    let few = |column| vec![Predicate::new(column, Op::Eq, "3")];
+
+    let first = TempFile::new(".csv", &("id,text,n\n".to_string() + &rows(&csv)));
+    let second = TempFile::new(".csv", &("n,id,text\n".to_string() + &rows(&|i| format!("{},{i},x\n", i % 10))));
+    let broken = TempFile::new(".csv", &("id,text,n\n".to_string() + &rows(&csv) + "1,\"no end\n" + &csv(1).replace('"', "")));
+    let lines = TempFile::new(".ndjson", &(rows(&json)));
+    let broken_lines = TempFile::new(".ndjson", &(rows(&json) + "{\"id\":}\n" + &rows(&json)));
+    let all = QueryOptions::default;
+    let cases: Vec<(&TempFile, QueryOptions)> = vec![
+        (&first, all()),
+        (&first, QueryOptions { predicates: few(2), ..all() }),
+        (&first, QueryOptions { columns: Some(vec![2, 0, 9]), stop_after_column: Some(9), negate: true, predicates: few(2), ..all() }),
+        (&first, QueryOptions { more_files: vec![second.0.clone(), first.0.clone()], ..all() }),
+        (&broken, all()),
+        (&lines, all()),
+        (&lines, QueryOptions { extra_columns: vec!["rare".into()], columns: Some(vec![2, 0]), ..all() }),
+        (&lines, QueryOptions { extra_columns: vec!["rare".into()], ..all() }),
+        (&lines, QueryOptions { extra_columns: vec!["none".into()], ..all() }),
+        (&broken_lines, all()),
+        (&lines, QueryOptions { more_files: vec![broken_lines.0.clone()], columns: Some(vec![1]), ..all() }),
+    ];
+    for (i, (file, options)) in cases.iter().enumerate() {
+        let want = read(&file.0, options);
+        for threads in [2, 3, 8] {
+            assert!(written(&file.0, options, threads, usize::MAX) == want, "case {i}, {threads} threads");
+        }
+        // Whoever reads the output has enough.
+        let (text, end) = written(&file.0, options, 4, 1);
+        assert!(want.0.starts_with(&text) && (want.0.len() < 1 << 20 || (end == Ok(true) && text.len() < want.0.len())), "case {i}");
+    }
+}
+
+#[test]
+fn rows_that_one_thread_writes() {
+    let big = "{\"a\":1}\n".repeat(200_000);
+    let list = TempFile::new(".json", &(format!("[{}]", "{\"a\":1},".repeat(100_000) + "{\"a\":1}")));
+    let (lines, small) = (TempFile::new(".ndjson", &big), TempFile::new(".csv", "a\n1\n"));
+    let limit = QueryOptions { limit: Some(3), ..Default::default() };
+    for (file, options, threads) in [(&list, &Default::default(), 4), (&small, &Default::default(), 4), (&lines, &limit, 4), (&lines, &Default::default(), 1)] {
+        assert_eq!(written(&file.0, options, threads, usize::MAX), (String::new(), Ok(false)));
+    }
+}
+
+/// The other threads must not wait for one that is gone.
+#[test]
+fn a_panic_does_not_hang() {
+    let lines = TempFile::new(".ndjson", &"{\"a\":1}\n".repeat(1_000_000));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let write = |_: &mut Vec<u8>, _: Row<'_>| {
+        assert!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 300_000, "on purpose");
+        Ok(())
+    };
+    let end = std::panic::catch_unwind(|| parallel::write_rows(&lines.0, &Default::default(), 4, write, |_| true));
+    assert!(!matches!(end, Ok(Ok(_))));
 }
