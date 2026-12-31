@@ -5,6 +5,7 @@ mod common;
 use std::path::Path;
 
 use common::{in_every_format, strings, TempFile};
+use scanio_core::csv::write_field;
 use scanio_core::{group_by, parallel, Error, Op, Predicate, Query, QueryOptions, Result, Row};
 
 const THREADS: [usize; 5] = [0, 1, 2, 3, 8];
@@ -432,6 +433,28 @@ fn rows_are_written_in_order() {
         let want = read(&file.0, options);
         for threads in [2, 3, 8] {
             assert!(written(&file.0, options, threads, usize::MAX) == want, "case {i}, {threads} threads");
+        }
+        let mut q = Query::open(&file.0, options.clone()).unwrap();
+        let mut csv = Vec::new();
+        let end = loop {
+            match q.advance() {
+                Ok(true) => {
+                    for (i, field) in q.row().iter().enumerate() {
+                        csv.extend((i > 0).then_some(b','));
+                        write_field(&mut csv, field, b',');
+                    }
+                    csv.push(b'\n');
+                }
+                end => break end.map(|_| true),
+            }
+        };
+        for threads in [2, 8] {
+            let mut got = Vec::new();
+            let got_end = parallel::write_csv(&file.0, options, threads, |bytes| {
+                got.extend_from_slice(bytes);
+                true
+            });
+            assert!((got, got_end) == (csv.clone(), end), "case {i} as CSV, {threads} threads");
         }
         // Whoever reads the output has enough.
         let (text, end) = written(&file.0, options, 4, 1);

@@ -204,15 +204,19 @@ impl Quoting {
     /// the state then and the position, or `None` if `data` ends first.
     pub(crate) fn after_any_line(delimiter: u8, data: &[u8]) -> Option<(Quoting, usize)> {
         // Without a quote it always makes a difference.
-        memchr(b'"', data)?;
+        let mut pos = memchr(b'"', data)?.saturating_sub(1);
         let mut outside = Quoting::new(delimiter);
         let mut inside = Quoting::open(delimiter);
-        for (i, &byte) in data.iter().enumerate() {
+        while let Some(&byte) = data.get(pos) {
             outside.next(byte);
             inside.next(byte);
+            pos += 1;
             if outside == inside {
-                return Some((outside, i + 1));
+                return Some((outside, pos));
             }
+            // Of the bytes up to the next quote only the last one matters.
+            let rest = &data[pos..];
+            pos += memchr(b'"', rest).unwrap_or(rest.len()).saturating_sub(1);
         }
         None
     }
