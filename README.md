@@ -39,8 +39,8 @@ Against other engines, on real NYC taxi data (1M rows, 425 MB, 51 columns; a
 
 ![Time per query and memory for libscanio, DuckDB, Polars, PyArrow and pandas](https://raw.githubusercontent.com/melihbirim/libscanio/main/docs/compare-1m.svg)
 
-libscanio is also first on all seven with NDJSON, and on six with 20M rows (8.5 GB).
-There Polars counts all rows faster: 0.51 s, libscanio 0.69 s, but with 8.2 GB of memory.
+libscanio is also first on all seven with 20M rows (8.5 GB) and with NDJSON. On
+CSV the count of all rows is the closest: 0.54 s for 20M rows, Polars 0.62 s.
 DuckDB and Polars are much faster on most queries once the file is converted to Parquet, which
 libscanio does not read: convert if you query the same file many times.
 The queries, the method and every number: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

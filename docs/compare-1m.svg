@@ -11,20 +11,20 @@ text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#191919}
 <text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Every engine returned the same answer.</text>
 <text class="head" x="24.0" y="88">count of all rows</text>
 <text class="head" x="90.0" y="112" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 101h7.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-7.1z"/>
-<text x="115.1" y="112">0.037 s</text>
+<path class="us" d="M98.0 101h5.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-5.3z"/>
+<text x="113.3" y="112">0.031 s</text>
 <text class="soft" x="90.0" y="136" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 125h92.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-92.3z"/>
-<text x="200.3" y="136">0.320 s</text>
+<path class="other" d="M98.0 125h90.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-90.5z"/>
+<text x="198.5" y="136">0.316 s</text>
 <text class="soft" x="90.0" y="160" text-anchor="end">Polars</text>
-<path class="other" d="M98.0 149h10.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-10.1z"/>
-<text x="118.1" y="160">0.047 s</text>
+<path class="other" d="M98.0 149h8.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-8.9z"/>
+<text x="116.9" y="160">0.043 s</text>
 <text class="soft" x="90.0" y="184" text-anchor="end">PyArrow</text>
 <path class="other" d="M98.0 173h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="364.0" y="184">0.864 s</text>
+<text x="364.0" y="184">0.869 s</text>
 <text class="soft" x="90.0" y="208" text-anchor="end">pandas</text>
-<path class="other" d="M98.0 197h208.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-208.8z"/>
-<text x="316.8" y="208">0.707 s</text>
+<path class="other" d="M98.0 197h221.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-221.0z"/>
+<text x="329.0" y="208">0.752 s</text>
 <path class="base" d="M98.0 96v120"/>
 <text class="head" x="460.0" y="88">count where rate_code_id = 6</text>
 <text class="head" x="526.0" y="112" text-anchor="end">libscanio</text>
