@@ -56,15 +56,16 @@ Python and [Node](node/) bindings; an [MCP server](mcp/). No multi-column
 GROUP BY/ORDER BY yet. The Rust core is a crate in this repository, not
 published on crates.io.
 
-CSV quoting follows RFC 4180 except quoted fields cannot contain a newline
-(the reader is line-oriented, by design — see [DESIGN.md](docs/DESIGN.md)).
+CSV quoting follows RFC 4180, with line breaks in quoted fields. A record that
+goes over several lines can have up to 16 MiB: a longer one is an
+`UnterminatedQuote` error, because then a quote is probably missing.
 Rows with more or fewer fields than the header are handled: extras get a
 positional `colN` key, missing ones are absent.
 
 A broken CSV quote or a mistake in a JSON record, such as `{"a": 1, "c" 3}`,
 `{"a": oops}` or `{"a": 1,}`, is an error everywhere, also when the query does not
-need that column. Only a plain `count()` does not notice, because it does not read
-the rows. `NaN`, `Infinity` and `-Infinity` are not JSON, but accepted, because
+need that column. Only a plain `count()` does not notice broken JSON, because it does not
+read the records. `NaN`, `Infinity` and `-Infinity` are not JSON, but accepted, because
 Python writes them. Lists and objects can be 1,024 levels deep.
 
 ## Quickstart

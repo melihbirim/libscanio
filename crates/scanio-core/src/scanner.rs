@@ -38,7 +38,28 @@ fn has_lone_cr(header: &[u8]) -> bool {
     memchr::memchr_iter(b'\r', &header[..end]).any(|i| memchr::memchr_iter(b'"', &header[..i]).count() % 2 == 0)
 }
 
-/// Reads one row at a time. The first line is the header.
+/// Splits the record that starts with `line`, the last one read. If a quoted field
+/// goes on after it, reads the rest of the record too.
+#[inline]
+fn split(
+    reader: &mut ChunkReader,
+    fields: &mut Fields,
+    line: Record,
+    ScannerOptions { delimiter, limits, .. }: &ScannerOptions,
+    stop: Option<usize>,
+) -> Result<Record> {
+    match fields.split(reader.get(line), *delimiter, limits, stop) {
+        Ok(()) => Ok(line),
+        Err(Error::UnterminatedQuote) => {
+            let record = reader.finish_record(line, *delimiter, limits)?;
+            fields.split(reader.get(record), *delimiter, limits, stop)?;
+            Ok(record)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads one row at a time. The first one is the header.
 pub struct Scanner {
     reader: ChunkReader,
     options: ScannerOptions,
@@ -63,14 +84,13 @@ impl Scanner {
     }
 
     pub(crate) fn start(mut reader: ChunkReader, options: ScannerOptions) -> Result<Scanner> {
-        let record = reader.next_line(&options.limits)?.ok_or(Error::EmptyFile)?;
-        let mut fields = Fields::default();
-        let line = reader.get(record);
-        if has_lone_cr(line) {
+        let line = reader.next_line(&options.limits)?.ok_or(Error::EmptyFile)?;
+        if has_lone_cr(reader.get(line)) {
             return Err(Error::UnsupportedLineEnding);
         }
-        fields.split(line, options.delimiter, &options.limits, None)?;
-        let header = fields.row(line).iter().map(copy).collect::<Result<_>>()?;
+        let mut fields = Fields::default();
+        let record = split(&mut reader, &mut fields, line, &options, None)?;
+        let header = fields.row(reader.get(record)).iter().map(copy).collect::<Result<_>>()?;
         Ok(Scanner { reader, options, header, fields, record, failed: None, rest: VecDeque::new(), order: None })
     }
 
@@ -83,7 +103,9 @@ impl Scanner {
     fn next_file(&mut self) -> Result<bool> {
         let Some(next) = self.rest.pop_front() else { return Ok(false) };
         self.reader = ChunkReader::open(&next.path, self.options.chunk_size)?;
-        self.reader.next_line(&self.options.limits)?;
+        if let Some(line) = self.reader.next_line(&self.options.limits)? {
+            split(&mut self.reader, &mut self.fields, line, &self.options, None)?;
+        }
         self.order = next.order;
         Ok(true)
     }
@@ -111,22 +133,17 @@ impl Scanner {
 
     #[inline]
     fn try_advance(&mut self) -> Result<bool> {
-        let record = loop {
+        let line = loop {
             match self.reader.next_line(&self.options.limits)? {
-                Some(record) => break record,
+                Some(line) => break line,
                 None if self.next_file()? => {}
                 None => return Ok(false),
             }
         };
-        self.record = record;
-        let line = self.reader.get(record);
-        let ScannerOptions { limits, delimiter, stop_after_column, .. } = &self.options;
-        match &self.order {
-            None => self.fields.split(line, *delimiter, limits, *stop_after_column)?,
-            Some(order) => {
-                self.fields.split(line, *delimiter, limits, None)?;
-                self.fields.reorder(order)?;
-            }
+        let stop = if self.order.is_none() { self.options.stop_after_column } else { None };
+        self.record = split(&mut self.reader, &mut self.fields, line, &self.options, stop)?;
+        if let Some(order) = &self.order {
+            self.fields.reorder(order)?;
         }
         Ok(true)
     }

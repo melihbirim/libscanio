@@ -38,7 +38,7 @@ consumes every field with the same Python length checksum loop; materialization
 retains all tuples. Peak RSS includes the interpreter, measured before content
 hashing. Ordered output hashes and row counts match across engines. The fixture
 includes Unicode, quoted commas, and escaped quotes, but no multiline records
-(the existing parser does not support those).
+(the parser did not support those then).
 
 | Workload | CPython bridge | Previous ctypes bridge | Python csv.reader |
 |---|---:|---:|---:|

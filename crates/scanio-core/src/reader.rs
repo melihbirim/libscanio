@@ -11,7 +11,7 @@ use crate::json::decode_string;
 use crate::limits::InputLimits;
 use crate::memory::{append, push, zeroed};
 use crate::mistake::{find_mistake, Mistake};
-use crate::quoting::RecordCount;
+use crate::quoting::{Quoting, RecordCount, MAX_MULTILINE};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -667,6 +667,39 @@ impl ChunkReader {
                 return Ok(Some(Record::Joined { end: without_cr(&self.joined) }));
             }
             self.fill()?;
+        }
+    }
+
+    /// The line that [`ChunkReader::next_line`] returned last ends inside quotes:
+    /// the whole CSV record that it starts.
+    #[cold]
+    pub(crate) fn finish_record(&mut self, line: Record, delimiter: u8, limits: &InputLimits) -> Result<Record> {
+        if let Record::Chunk { start, .. } = line {
+            append(&mut self.joined, &self.chunk[start..self.pos])?;
+        } else if self.pos > 0 && self.chunk[self.pos - 1] == b'\n' {
+            push(&mut self.joined, b'\n')?;
+        } else {
+            return Err(Error::UnterminatedQuote);
+        }
+        let mut quoting = Quoting::open(delimiter);
+        loop {
+            let rest = &self.chunk[self.pos..self.len];
+            let end = quoting.find_end(rest);
+            let part = &rest[..end.unwrap_or(rest.len())];
+            limits.check_record(self.joined.len(), part.len())?;
+            if self.joined.len() + part.len() > MAX_MULTILINE {
+                return Err(Error::UnterminatedQuote);
+            }
+            append(&mut self.joined, part)?;
+            self.pos = end.map_or(self.len, |end| self.pos + end + 1);
+            if end.is_none() && !self.eof {
+                self.fill()?;
+                continue;
+            }
+            if quoting.is_open() {
+                return Err(Error::UnterminatedQuote);
+            }
+            return Ok(Record::Joined { end: without_cr(&self.joined) });
         }
     }
 

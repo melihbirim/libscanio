@@ -95,7 +95,7 @@ explicit. Native work runs synchronously on the calling thread, including
 within async iterators, so long operations can block the event loop.
 
 An argument of the wrong type, such as `limit: '10'`, is a `TypeError`.
-CSV multiline quoted records are not supported. Nested JSON objects become
+Quoted CSV fields can have line breaks. Nested JSON objects become
 columns such as `user.id`; lists stay one column of JSON text.
 
 - [API and examples](https://github.com/melihbirim/libscanio#readme)
