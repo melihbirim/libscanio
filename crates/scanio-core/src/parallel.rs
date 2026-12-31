@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use memchr::memchr;
@@ -446,6 +446,113 @@ fn run<R: Copy + Sync, T: Send>(ranges: &[R], threads: usize, work: impl Fn(R) -
     })
 }
 
+/// Runs `work` on every piece, on `threads` threads, and `take` on the results in
+/// the order of the pieces, on this thread. `take` returns the next `hint`, or `None`
+/// to end. The pieces that are being worked on follow the last taken one closely.
+fn in_order<R: Copy + Sync, H: Clone + Send, T: Send>(
+    pieces: &[R],
+    threads: usize,
+    mut hint: H,
+    work: impl Fn(H, R) -> Result<T> + Sync,
+    mut take: impl FnMut(Result<T>) -> Result<Option<H>>,
+) -> Result<()> {
+    let threads = threads.min(pieces.len());
+    if threads <= 1 {
+        for &piece in pieces {
+            match take(work(hint.clone(), piece))? {
+                Some(next) => hint = next,
+                None => break,
+            }
+        }
+        return Ok(());
+    }
+    let queue = Mutex::new(Queue { next: 0, taken: 0, hint, results: Vec::new(), end: false });
+    let changed = Condvar::new();
+    let ahead = 2 * threads;
+    let worker = || {
+        let _guard = EndQueue(&queue, &changed, false);
+        let mut now = lock(&queue);
+        loop {
+            while !now.end && now.next >= now.taken + ahead && now.next < pieces.len() {
+                now = changed.wait(now).unwrap_or_else(PoisonError::into_inner);
+            }
+            let (i, hint) = (now.next, now.hint.clone());
+            let Some(&piece) = pieces.get(i).filter(|_| !now.end) else { return };
+            now.next += 1;
+            drop(now);
+            let result = work(hint, piece);
+            now = lock(&queue);
+            now.results.push((i, result));
+            changed.notify_all();
+        }
+    };
+    thread::scope(|scope| {
+        // However this ends, the workers do too.
+        let _guard = EndQueue(&queue, &changed, true);
+        let workers: Vec<_> = (0..threads).map_while(|_| thread::Builder::new().spawn_scoped(scope, worker).ok()).collect();
+        THREADS_STARTED.fetch_add(workers.len(), Ordering::Relaxed);
+        if workers.is_empty() {
+            return Err(Error::SystemResources);
+        }
+        let result = (0..pieces.len()).try_for_each(|i| {
+            let mut now = lock(&queue);
+            let result = loop {
+                if let Some(at) = now.results.iter().position(|(n, _)| *n == i) {
+                    break now.results.swap_remove(at).1;
+                }
+                if now.end {
+                    return Err(Some(Error::Unexpected));
+                }
+                now = changed.wait(now).unwrap_or_else(PoisonError::into_inner);
+            };
+            drop(now);
+            let hint = take(result).map_err(Some)?.ok_or(None)?;
+            let mut now = lock(&queue);
+            (now.taken, now.hint) = (i + 1, hint);
+            changed.notify_all();
+            Ok(())
+        });
+        end(&queue, &changed);
+        // Not a panic of this thread too.
+        workers.into_iter().for_each(|worker| drop(worker.join()));
+        match result {
+            Err(Some(e)) => Err(e),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// What the threads of [`in_order`] share.
+struct Queue<H, T> {
+    /// The next piece to work on.
+    next: usize,
+    /// How many results were taken.
+    taken: usize,
+    hint: H,
+    results: Vec<(usize, T)>,
+    end: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn end<H, T>(queue: &Mutex<Queue<H, T>>, changed: &Condvar) {
+    lock(queue).end = true;
+    changed.notify_all();
+}
+
+/// Ends the work if this thread panics, or always.
+struct EndQueue<'a, H, T>(&'a Mutex<Queue<H, T>>, &'a Condvar, bool);
+
+impl<H, T> Drop for EndQueue<'_, H, T> {
+    fn drop(&mut self) {
+        if self.2 || thread::panicking() {
+            end(self.0, self.1);
+        }
+    }
+}
+
 /// How many rows the file has, by counting lines or objects without parsing.
 pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
     count_rows_as(path.as_ref(), &QueryOptions::default(), threads)
@@ -734,14 +841,19 @@ impl<'a> Table<'a> {
 
     /// Reads the file in blocks on several threads. `merge` gets the result of
     /// each block in file order, up to the first that failed, and returns whether
-    /// to go on. The next blocks start only after that. So memory depends on the
-    /// size of a block and not on that of the file.
-    fn read_blocks<S: Sync, T: Send>(
+    /// to go on. It is called on this thread. No thread is more than a few blocks
+    /// ahead of it, so memory depends on the size of a block and not on that of the
+    /// file.
+    ///
+    /// `read` also gets the `hint` about what was merged when it starts, which is
+    /// not the same in every run.
+    fn read_blocks<S, H: Clone + Send, T: Send>(
         &self,
         threads: usize,
         block: u64,
         mut state: S,
-        read: impl Fn(&S, Piece) -> Result<T> + Sync,
+        hint: impl Fn(&S) -> H,
+        read: impl Fn(H, Piece) -> Result<T> + Sync,
         mut merge: impl FnMut(&mut S, T) -> Result<bool>,
     ) -> Result<S> {
         let bytes = self.bytes();
@@ -749,32 +861,32 @@ impl<'a> Table<'a> {
         // Smaller blocks for a small file, so that every thread has one.
         let n = usize::try_from(bytes.div_ceil(block)).unwrap_or(usize::MAX).max(threads);
         let mut pieces = self.pieces(n)?;
-        let mut done = 0;
-        'cut: while done < pieces.len() {
-            // One for each thread, or more of them if they are from small files.
-            let mut bytes = 0;
-            let fits = |(i, piece): &(usize, &Piece)| {
-                bytes += piece.range.end - piece.range.start;
-                *i < threads || bytes <= block.saturating_mul(threads as u64)
-            };
-            let now = &pieces[done..][..pieces[done..].iter().enumerate().take_while(fits).count()];
-            for part in run(now, threads, |piece| read(&state, piece))? {
+        loop {
+            let mut done = 0;
+            let mut error = None;
+            in_order(&pieces, threads, hint(&state), &read, |part| {
                 let part = match part {
                     Ok(part) => part,
                     Err(e) => {
-                        pieces = self.recut(&pieces[done..], e)?;
-                        done = 0;
-                        continue 'cut;
+                        error = Some(e);
+                        return Ok(None);
                     }
                 };
                 if !merge(&mut state, part)? {
-                    return Ok(state);
+                    return Ok(None);
                 }
                 done += 1;
+                Ok(Some(hint(&state)))
+            })?;
+            match error {
+                Some(e) => pieces = self.recut(&pieces[done..], e)?,
+                None if done == pieces.len() => {
+                    self.finish()?;
+                    return Ok(state);
+                }
+                None => return Ok(state),
             }
         }
-        self.finish()?;
-        Ok(state)
     }
 
     /// See [`write_rows`]. `write` turns a piece into bytes.
@@ -1048,7 +1160,7 @@ pub(crate) fn check(
             return Ok(false);
         }
     }
-    let read = |_: &(), piece| {
+    let read = |(), piece| {
         let stopped = Cell::new(false);
         let part = (Checked::default(), Vec::new());
         let read = table.read(piece, Need::UpTo(None), part, |_, _| true, |(checked, errors), row| {
@@ -1067,7 +1179,7 @@ pub(crate) fn check(
     // Rows that are kept take several times the memory of the block they are from.
     let keeps_rows = options.valid_as_csv || options.keep_errors == usize::MAX;
     let block = if keeps_rows { BLOCK / 8 } else { BLOCK };
-    table.read_blocks(threads, block, (), read, |_, checked| visit(checked))?;
+    table.read_blocks(threads, block, (), |_| (), read, |_, checked| visit(checked))?;
     Ok(true)
 }
 
@@ -1174,7 +1286,7 @@ fn group_blocks(table: &Table<'_>, group_column: usize, agg_column: usize, threa
     let need = Need::Checked(table.last_column([group_column, agg_column]));
     // One block: its groups, and for each number the group and the value.
     type Block = (Groups, Vec<(u32, f64)>);
-    let read = |_: &Groups, piece| {
+    let read = |(), piece| {
         table.read(piece, need, Block::default(), |_, _| true, |(groups, values), row| {
             let Some(key) = row.get(group_column) else { return Ok(()) };
             let group = groups.position(key)?;
@@ -1184,7 +1296,7 @@ fn group_blocks(table: &Table<'_>, group_column: usize, agg_column: usize, threa
             Ok(())
         })
     };
-    table.read_blocks(threads, block, Groups::default(), read, |total, (groups, values)| {
+    table.read_blocks(threads, block, Groups::default(), |_| (), read, |total, (groups, values)| {
         let mut positions = with_room(groups.entries().len())?;
         for (key, _) in groups.entries() {
             positions.push(total.position(key)?);
@@ -1203,7 +1315,7 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
     }
     let table = Table::open(path.as_ref(), options)?;
     let need = Need::UpTo(options.stop_after_column);
-    let read = |_: &Aggregate, piece| {
+    let read = |(), piece| {
         table.read(piece, need, Vec::new(), |_, _| true, |values, row| {
             match row.get(column).and_then(parse_numeric) {
                 Some(v) => push(values, v),
@@ -1211,7 +1323,7 @@ pub fn aggregate(path: impl AsRef<Path>, options: &QueryOptions, column: usize, 
             }
         })
     };
-    table.read_blocks(threads, BLOCK, Aggregate::default(), read, |total, values| {
+    table.read_blocks(threads, BLOCK, Aggregate::default(), |_| (), read, |total, values| {
         values.into_iter().for_each(|v| total.add(v));
         Ok(true)
     })
@@ -1227,10 +1339,10 @@ pub fn frequencies(path: impl AsRef<Path>, options: &QueryOptions, column: usize
 
 fn frequency_blocks(table: &Table<'_>, column: usize, threads: usize, block: u64) -> Result<Frequencies> {
     let need = Need::Checked(table.last_column([column]));
-    let read = |_: &Counts, piece| {
+    let read = |(), piece| {
         table.read(piece, need, Counts::default(), |_, _| true, |counts, row| counts.add(row.get(column).unwrap_or_default(), 1))
     };
-    let counts = table.read_blocks(threads, block, Counts::default(), read, |total, counts| {
+    let counts = table.read_blocks(threads, block, Counts::default(), |_| (), read, |total, counts| {
         total.merge(&counts)?;
         Ok(true)
     })?;
@@ -1249,10 +1361,10 @@ pub fn stats(path: impl AsRef<Path>, options: &QueryOptions, threads: usize) -> 
 fn stats_blocks(table: &Table<'_>, threads: usize, block: u64) -> Result<Vec<(Vec<u8>, ColumnStats)>> {
     let header = table.json.as_ref();
     let start = stats::Table::new(table.header.len(), header)?;
-    let read = |total: &stats::Table, piece| {
-        table.read_records(piece, Need::UpTo(None), total.next(header)?, |_, _| true, stats::Table::add)
+    let read = |kinds: Arc<[ColumnStats]>, piece| {
+        table.read_records(piece, Need::UpTo(None), stats::Table::after(&kinds, header)?, |_, _| true, stats::Table::add)
     };
-    let total = table.read_blocks(threads, block, start, read, |total, part| {
+    let total = table.read_blocks(threads, block, start, stats::Table::kinds, read, |total, part| {
         total.merge(part)?;
         Ok(true)
     })?;
@@ -1290,11 +1402,11 @@ fn top_k_blocks(
     let need = Need::AllAfter(table.last_column([column]));
     let visible = table.visible();
     let key = |row: Row<'_>| row.get(column).and_then(parse_numeric);
-    let read = |total: &Best<OwnedRow>, piece| {
+    let read = |worst: Option<f64>, piece| {
         // The keys of the best rows of this block, and all rows that were ever
         // among them.
         let part = (Best::<()>::new(k, descending), Vec::new());
-        let wants = |(best, _): &(Best<()>, _), row: Row<'_>| key(row).is_some_and(|key| best.accepts(key) && total.accepts(key));
+        let wants = |(best, _): &(Best<()>, _), row: Row<'_>| key(row).is_some_and(|key| best.accepts(key) && worst.is_none_or(|worst| best.is_better(key, worst)));
         let part = table.read(piece, need, part, wants, |(best, rows), row| {
             if let Some(key) = key(row) {
                 best.insert(key, ())?;
@@ -1304,7 +1416,7 @@ fn top_k_blocks(
         })?;
         Ok(part.1)
     };
-    let best = table.read_blocks(threads, block, Best::new(k, descending), read, |best, rows| {
+    let best = table.read_blocks(threads, block, Best::new(k, descending), Best::worst, read, |best, rows| {
         for (key, row) in rows {
             if best.accepts(key) {
                 best.insert(key, row)?;
@@ -1351,7 +1463,7 @@ mod tests {
         let mut text = String::from("key,value\n");
         for i in 0..3000u32 {
             // Sums of these depend on the order they are added in.
-            let value = f64::from(i % 97) * 0.1 + 1e15 * f64::from(i % 5);
+            let value = f64::from(i % 97) * 0.1 + 1e15 * (f64::from(i % 5) - 2.0);
             text += &format!("k{},{}\n", i * i % 41, if i % 50 == 0 { "text".into() } else { value.to_string() });
         }
         text.pop();
@@ -1377,6 +1489,37 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn results_are_taken_in_order() {
+        let pieces: Vec<usize> = (0..200).collect();
+        for threads in [1, 2, 7] {
+            for stop in [0, 1, 50, 199, 200] {
+                let mut taken = Vec::new();
+                let busy = AtomicUsize::new(0);
+                let work = |hint: usize, i: usize| {
+                    // Later pieces are often done first, but none is far ahead.
+                    thread::sleep(std::time::Duration::from_micros((i * 37 % 5) as u64 * 40));
+                    assert!(hint <= i && i < hint + 2 * threads.max(1) + 1);
+                    busy.fetch_add(1, Ordering::Relaxed);
+                    if i % 3 == 0 { Err(Error::OutOfMemory) } else { Ok(i) }
+                };
+                in_order(&pieces, threads, 0, work, |result| {
+                    let i = taken.len();
+                    assert_eq!(result, if i % 3 == 0 { Err(Error::OutOfMemory) } else { Ok(i) });
+                    taken.push(i);
+                    Ok((i < stop).then_some(i + 1))
+                })
+                .unwrap();
+                assert_eq!(taken.len(), 200.min(stop + 1));
+                assert!(busy.into_inner() <= taken.len() + 2 * threads);
+            }
+            let end = in_order(&pieces, threads, (), |(), i| Ok(i), |_| Err::<Option<()>, _>(Error::InvalidJson));
+            assert_eq!(end, Err(Error::InvalidJson));
+        }
+        let panics = |(), i: usize| if i == 60 { panic!("on purpose") } else { Ok(i) };
+        assert_eq!(in_order(&pieces, 4, (), panics, |_| Ok(Some(()))), Err(Error::Unexpected));
     }
 
     /// With line breaks in quotes, at every place to cut.

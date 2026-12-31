@@ -22,7 +22,12 @@ impl<T> Best<T> {
         Best { entries: Vec::new(), k, descending }
     }
 
-    fn is_better(&self, a: f64, b: f64) -> bool {
+    /// The worst entry, if a new one would have to be better.
+    pub(crate) fn worst(&self) -> Option<f64> {
+        self.entries.first().filter(|_| self.entries.len() == self.k).map(|e| e.0)
+    }
+
+    pub(crate) fn is_better(&self, a: f64, b: f64) -> bool {
         if self.descending { a > b } else { a < b }
     }
 

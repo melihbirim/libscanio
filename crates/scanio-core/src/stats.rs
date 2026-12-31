@@ -1,5 +1,7 @@
 //! What is in each column, and how often each value of one column occurs.
 
+use std::sync::Arc;
+
 use std::cmp::Ordering;
 
 use crate::counts::{Counts, Frequencies};
@@ -230,11 +232,16 @@ impl Table {
         Ok(Table { rows: 0, columns: (0..n_columns).map(|_| Values::default()).collect(), late, keep_numbers: false })
     }
 
-    /// For rows that come after those of this table.
-    pub(crate) fn next(&self, header: Option<&JsonHeader>) -> Result<Table> {
+    /// What the values of each column can still be.
+    pub(crate) fn kinds(&self) -> Arc<[ColumnStats]> {
+        self.columns.iter().map(|c| c.stats.kinds()).collect()
+    }
+
+    /// For rows that come after those of a table with these `kinds`.
+    pub(crate) fn after(kinds: &[ColumnStats], header: Option<&JsonHeader>) -> Result<Table> {
         let late = header.map(|h| LateColumns::new(h, true)).transpose()?;
         // A column that has text already needs no numbers.
-        let columns = self.columns.iter().map(|c| Values { stats: c.stats.kinds(), numbers: Vec::new() }).collect();
+        let columns = kinds.iter().map(|kinds| Values { stats: kinds.kinds(), numbers: Vec::new() }).collect();
         Ok(Table { rows: 0, columns, late, keep_numbers: true })
     }
 
