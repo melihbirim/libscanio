@@ -44,6 +44,11 @@ impl Quoting {
         self.inside != 0
     }
 
+    pub(crate) fn is_open_after(mut self, data: &[u8]) -> bool {
+        self.any_quotes(data);
+        self.is_open()
+    }
+
     #[inline]
     fn next(&mut self, byte: u8) {
         let quote = byte == b'"';
