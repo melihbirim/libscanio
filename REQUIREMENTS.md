@@ -20,6 +20,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
 - [x] Line breaks in quoted CSV fields, everywhere and on every core. A plain `count` was wrong for them.
 - [x] The command writes rows with every core, in the order of the file.
+- [x] No core waits for the others between two blocks: `topk`, `aggregate`, `group_by`, `stats`, `freq` and validation.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
 - [x] The command line for people in a terminal, see below.
@@ -46,7 +47,7 @@ Decided:
 Chosen while building it:
 
 - `-` as the file reads a pipe. JSON is recognised by a `{` or `[` at the start, and `--from csv` or `--from ndjson` overrules that. A pipe is read on one thread, so it is slower than a file.
-- Every core also writes rows: each takes the next 1 MB of the file and waits for its turn to write, so the order is that of the file and memory does not grow with it. One core reads tables in a terminal, `--limit`, pipes, JSON lists and JSON objects over several lines.
+- Every core also writes rows: each takes the next 512 KB of the file, less with more than 4 cores, and waits for its turn to write. So the order is that of the file, and memory stayed below 16 MB in every test. CSV that would be written as it was read is copied, and not split and put together again. One core reads tables in a terminal, `--limit`, pipes, JSON lists and JSON objects over several lines.
 - Rows of a pipe are shown as they arrive, so `tail -f app.log | scanio -` works.
 - A file with the name of a command is read with `./stats`.
 - A JSON object may go over several lines, in the packages too: found by testing with real files from GitHub, where 24 did not work. It is kept in memory as a whole, like any row.
