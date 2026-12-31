@@ -11,20 +11,20 @@ text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#191919}
 <text class="soft" x="24" y="55">Each panel has its own scale, from zero. NYC taxi data, 51 columns. Every engine returned the same answer.</text>
 <text class="head" x="24.0" y="88">count of all rows</text>
 <text class="head" x="90.0" y="112" text-anchor="end">libscanio</text>
-<path class="us" d="M98.0 101h2.7q2.7 0 2.7 2.7v8.6q0 2.7 -2.7 2.7h-2.7z"/>
-<text x="109.4" y="112">0.343 s</text>
+<path class="us" d="M98.0 101h6.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-6.8z"/>
+<text x="114.8" y="112">0.687 s</text>
 <text class="soft" x="90.0" y="136" text-anchor="end">DuckDB</text>
-<path class="other" d="M98.0 125h73.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-73.8z"/>
-<text x="181.8" y="136">5.0 s</text>
+<path class="other" d="M98.0 125h79.2q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-79.2z"/>
+<text x="187.2" y="136">5.3 s</text>
 <text class="soft" x="90.0" y="160" text-anchor="end">Polars</text>
-<path class="other" d="M98.0 149h3.8q3.8 0 3.8 3.8v6.4q0 3.8 -3.8 3.8h-3.8z"/>
-<text x="111.6" y="160">0.486 s</text>
+<path class="other" d="M98.0 149h4.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-4.0z"/>
+<text x="112.0" y="160">0.511 s</text>
 <text class="soft" x="90.0" y="184" text-anchor="end">PyArrow</text>
 <path class="other" d="M98.0 173h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="364.0" y="184">16.7 s</text>
+<text x="364.0" y="184">16.6 s</text>
 <text class="soft" x="90.0" y="208" text-anchor="end">pandas</text>
-<path class="other" d="M98.0 197h196.9q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-196.9z"/>
-<text x="304.9" y="208">12.9 s</text>
+<path class="other" d="M98.0 197h239.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-239.7z"/>
+<text x="347.7" y="208">15.5 s</text>
 <path class="base" d="M98.0 96v120"/>
 <text class="head" x="460.0" y="88">count where rate_code_id = 6</text>
 <text class="head" x="526.0" y="112" text-anchor="end">libscanio</text>
@@ -135,7 +135,7 @@ text{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#191919}
 <text x="566.0" y="652">819 MB</text>
 <text class="soft" x="526.0" y="676" text-anchor="end">Polars</text>
 <path class="other" d="M534.0 665h256.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-256.0z"/>
-<text x="800.0" y="676">8,202 MB</text>
+<text x="800.0" y="676">8,201 MB</text>
 <text class="soft" x="526.0" y="700" text-anchor="end">PyArrow</text>
 <path class="other" d="M534.0 689h20.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-20.8z"/>
 <text x="564.8" y="700">781 MB</text>
