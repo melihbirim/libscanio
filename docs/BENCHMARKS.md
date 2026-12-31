@@ -93,30 +93,30 @@ the number of columns was compared.
 
 **Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.10 GHz), 15 GB RAM.
 **Versions:** jq 1.7, qsv 16.1.0 (`qsvlite`), zsv 1.4.4, DuckDB 2.0.1, `scanio` on the way to 1.0.
-**Data:** the 1M taxi rows from above. Best of 5 to 9 runs, of 2 for jq and
-`qsv frequency`, one for `zsv desc`. The time is that of
+**Data:** the 1M taxi rows from above. Best of 5 runs, of 3 for
+DuckDB writing rows, of 2 for jq and how often each value occurs, one for `zsv desc`. The time is that of
 the whole command, with its start, and the file is in the disk cache.
 
 CSV, 425 MB:
 
 | question | scanio | zsv | qsv | qsv with index | DuckDB |
 |---|---|---|---|---|---|
-| count rows | 0.026 s | 0.031 s | 0.528 s | **0.008 s** | 0.453 s |
-| first 10 rows | **0.002 s** | 0.003 s | 0.666 s | 0.010 s | 0.221 s |
-| 2 columns of every row | 0.083 s | **0.076 s** | 0.526 s | 0.551 s | 0.553 s |
-| all columns of every row | **0.364 s** | 0.481 s | 1.3 s | – | 5.7 s |
-| count where total_amount > 50 | **0.064 s** | 0.373 s | – | – | 0.418 s |
-| 2 columns where cab_type = green | **0.076 s** | 0.311 s | 0.544 s | 0.677 s | 0.428 s |
-| how often each pickup_ntaname occurs | **0.081 s** | 0.698 s | 1.3 s | 0.287 s | 0.448 s |
-| average total_amount by cab_type | **0.077 s** | 0.520 s | – | – | 0.435 s |
-| statistics of all 51 columns | **0.683 s** | 79 s | 3.4 s | 0.763 s | 1.9 s |
+| count rows | 0.025 s | 0.029 s | 0.503 s | **0.008 s** | 0.451 s |
+| first 10 rows | **0.002 s** | 0.003 s | 0.643 s | 0.009 s | 0.204 s |
+| 2 columns of every row | **0.053 s** | 0.096 s | 0.594 s | 0.574 s | 0.496 s |
+| all columns of every row | **0.049 s** | 0.424 s | 1.2 s | – | 1.8 s |
+| count where total_amount > 50 | **0.051 s** | 0.306 s | – | – | 0.428 s |
+| 2 columns where cab_type = green | **0.071 s** | 0.364 s | 0.670 s | 0.739 s | 0.463 s |
+| how often each pickup_ntaname occurs | **0.070 s** | 0.705 s | 1.2 s | 0.309 s | 0.464 s |
+| average total_amount by cab_type | **0.059 s** | 0.556 s | – | – | 0.441 s |
+| statistics of all 51 columns | **0.455 s** | 79 s | 3.3 s | 0.916 s | 2.1 s |
 
 A CSV file full of quotes, 66 MB, 700,000 rows, 10 of the 12 columns like `"a,b 1"`:
 
 | question | scanio | zsv | qsv | DuckDB |
 |---|---|---|---|---|
-| count rows | 0.011 s | **0.009 s** | 0.117 s | 0.151 s |
-| 2 columns of every row | 0.028 s | **0.019 s** | 0.111 s | 0.270 s |
+| count rows | 0.010 s | **0.009 s** | 0.112 s | 0.165 s |
+| 2 columns of every row | 0.021 s | 0.021 s | 0.137 s | 0.182 s |
 
 NDJSON, 1.4 GB:
 
@@ -139,6 +139,10 @@ and zsv were below 35 MB too, except for the text search with an index (1 GB wit
 - That parser is made for files whose quotes follow the standard. With 4 cores it
   counted 999,997 instead of 1,000,000 records in a file of ours with line breaks in
   quotes. Its default parser, which is slower, counted them right.
+- DuckDB writes many rows faster with `copy` than in its shell, where all columns took
+  6.2 s.
+- `scanio` copies columns that follow each other as they are in the file, so all of
+  them are not slower than two.
 - Making the qsv index took 0.6–2.0 s, which is not in the table.
 - `qsv frequency` first examines every column and saves the result. That first run
   took 25 s without an index and 9 s with one. The table has the later runs.
@@ -152,8 +156,7 @@ and zsv were below 35 MB too, except for the text search with an index (1 GB wit
 - **jq** changes the shape of any JSON. `scanio` only reads records.
 - **qsv** has far more commands for CSV, such as joins, sorting and splitting, and its
   index makes repeated work on one file fast.
-- **zsv** is the fastest at taking a few columns out of a CSV file, above all one with
-  many quotes. It also compares files and reads CSV as spreadsheets do.
+- **zsv** is as fast as `scanio` for files with many quotes. It also compares files and reads CSV as spreadsheets do.
 - **DuckDB** has all of SQL, joins and Parquet.
 - **scanio** answers a quick question about a large CSV or JSON file, or a pipe,
   without SQL, an index or much memory.
@@ -176,12 +179,12 @@ duckdb -c "select * from '$F' limit 10"
 scanio $F --columns trip_id,total_amount
 qsv select trip_id,total_amount $F
 zsv select $F -W --parallel --parser fast -- trip_id total_amount
-duckdb -csv -c "select trip_id, total_amount from '$F'"
+duckdb -c "copy (select trip_id, total_amount from '$F') to '/dev/stdout' (format csv, header)"
 
 scanio $F
 qsv select 1- $F
 zsv select $F -W --parallel --parser fast
-duckdb -csv -c "select * from '$F'"
+duckdb -c "copy (select * from '$F') to '/dev/stdout' (format csv, header)"
 
 scanio $F --where "total_amount > 50" --count
 zsv sql $F --parser fast "select count(*) from data where cast(total_amount as real) > 50"
