@@ -8,6 +8,11 @@ whose answers differ gets no numbers.
 **Versions:** Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2, libscanio on the way to 1.0 (Rust).
 **Data:** [NYC taxi trips](https://blobs.duckdb.org/data/nyc-taxi-dataset/), 51 columns, CSV.
 
+The count of all rows on CSV was measured again on a 2.10 GHz Xeon, for all engines,
+after `libscanio` began to look at quotes there: a line break inside quotes does not
+end a row. That made it slower. On 20M rows Polars is faster now.
+The tables with Parquet copies below still have the count from before.
+
 ## Same CSV, 1M rows, 425 MB
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
@@ -18,7 +23,7 @@ whose answers differ gets no numbers.
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.022 s** | 0.300 s | 0.039 s | 0.841 s | 0.713 s | 1st |
+| count of all rows | **0.037 s** | 0.320 s | 0.047 s | 0.864 s | 0.707 s | 1st |
 | count where rate_code_id = 6 | **0.048 s** | 0.283 s | 0.179 s | 0.907 s | 0.546 s | 1st |
 | count where trip_distance > 5 | **0.055 s** | 0.305 s | 0.186 s | 0.937 s | 0.500 s | 1st |
 | all columns where rate_code_id = 6 | **0.036 s** | 0.565 s | 0.405 s | 1.6 s | 8.0 s | 1st |
@@ -32,13 +37,13 @@ whose answers differ gets no numbers.
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
-| 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 5 |
-| average place | 1.0 | 3.0 | 2.0 | 4.7 | 4.0 |
-| peak memory | 25–572 MB | 362–819 MB | 498–8,202 MB | 182–781 MB | 354–2,077 MB |
+| 1st places | 6 of 7 | 0 of 7 | 1 of 7 | 0 of 7 | 0 of 5 |
+| average place | 1.1 | 3.0 | 1.9 | 4.7 | 4.0 |
+| peak memory | 25–572 MB | 362–819 MB | 498–8,201 MB | 181–781 MB | 354–2,077 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.343 s** | 5.0 s | 0.486 s | 16.7 s | 12.9 s | 1st |
+| count of all rows | 0.687 s | 5.3 s | **0.511 s** | 16.6 s | 15.5 s | 2nd |
 | count where rate_code_id = 6 | **0.726 s** | 5.0 s | 2.5 s | 18.0 s | 10.6 s | 1st |
 | count where trip_distance > 5 | **0.817 s** | 5.1 s | 2.8 s | 18.3 s | 9.6 s | 1st |
 | all columns where rate_code_id = 6 | **0.567 s** | 9.1 s | 8.7 s | 32.7 s | out of memory | 1st |
@@ -95,7 +100,7 @@ CSV, 425 MB:
 
 | question | scanio | qsv | qsv with index | DuckDB |
 |---|---|---|---|---|
-| count rows | 0.022 s | 0.624 s | **0.010 s** | 0.466 s |
+| count rows | 0.035 s | 0.624 s | **0.010 s** | 0.466 s |
 | first 10 rows | **0.003 s** | 0.541 s | 0.010 s | 0.215 s |
 | count where total_amount > 50 | **0.066 s** | – | – | 0.423 s |
 | 2 columns where cab_type = green | **0.167 s** | 0.614 s | 0.752 s | 0.441 s |
