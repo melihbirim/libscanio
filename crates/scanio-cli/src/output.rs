@@ -41,6 +41,11 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// Then a row is what [`scanio_core::parallel::write_csv`] writes.
+    pub fn is_csv(&self) -> bool {
+        self.format == OutputFormat::Csv
+    }
+
     pub fn write<'a>(&self, out: &mut Vec<u8>, fields: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Result<()> {
         if self.format == OutputFormat::Csv {
             reserve_csv(out, fields.clone())?;

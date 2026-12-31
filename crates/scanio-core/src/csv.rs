@@ -290,6 +290,12 @@ impl<'a> Unquoted<'a> {
         Some(pos)
     }
 
+    /// After `None`: whether the line ends here and nothing in it was unknown.
+    #[inline(always)]
+    fn is_at_the_end(&self) -> bool {
+        self.next_block != usize::MAX && self.inside == 0
+    }
+
     /// Whether a quoted field is what stands between its first and last byte.
     #[inline(always)]
     fn is_plain(&self, start: usize, end: usize) -> bool {
@@ -330,15 +336,200 @@ pub(crate) fn equal_bytes(block: &[u8; BLOCK], byte: u8) -> u64 {
     found
 }
 
+/// Writes columns of CSV records as CSV: what [`write_field`] makes of each field,
+/// but by copying the bytes of the record where they are the same.
+pub(crate) struct Copier<'a> {
+    /// `None`: every field a record has.
+    columns: Option<&'a [usize]>,
+    /// The columns, those that follow each other as one: the first and the last.
+    runs: Vec<(usize, usize)>,
+    /// How many fields to look at.
+    wanted: usize,
+    /// Which of the first ones are written.
+    is_written: Vec<bool>,
+    delimiter: u8,
+    /// Where the fields start and end, as they are written.
+    found: Vec<(usize, usize)>,
+    fields: Fields,
+    projected: Vec<Span>,
+    /// For how many lines with quotes it is not worth to try.
+    skip: u32,
+}
+
+impl<'a> Copier<'a> {
+    pub(crate) fn new(columns: Option<&'a [usize]>, delimiter: u8) -> Result<Self> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &column in columns.unwrap_or_default() {
+            match runs.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(column) => *last = column,
+                _ => push(&mut runs, (column, column))?,
+            }
+        }
+        let wanted = columns.map_or(usize::MAX, |c| c.iter().max().map_or(0, |m| m.saturating_add(1)));
+        let mut is_written = vec![false; if columns.is_some() { wanted.min(1024) } else { 0 }];
+        for &column in columns.unwrap_or_default() {
+            if let Some(is_written) = is_written.get_mut(column) {
+                *is_written = true;
+            }
+        }
+        Ok(Copier { columns, runs, wanted, is_written, delimiter, found: Vec::new(), fields: Fields::default(), projected: Vec::new(), skip: 0 })
+    }
+
+    /// Fails if [`Fields::split`] does.
+    #[inline]
+    pub(crate) fn copy(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A bare CR is quoted in the output, and another delimiter is replaced.
+        let special = memchr::memchr2(b'"', b'\r', line);
+        if self.delimiter == b',' {
+            match special {
+                None if self.columns.is_none() => {
+                    reserve(out, line.len() + 1)?;
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                    return Ok(());
+                }
+                None if self.find(line)? => return self.write(line, out, true),
+                Some(_) if self.skip > 0 => self.skip -= 1,
+                Some(at) if memchr(b'\r', &line[at..]).is_none() => {
+                    if let Some(exact) = self.find_with_quotes(line)? {
+                        return self.write(line, out, exact);
+                    }
+                    self.skip = 16;
+                }
+                _ => {}
+            }
+        }
+        self.copy_slowly(line, out)
+    }
+
+    /// Finds the fields of a line without quotes. Returns `false` if there are too few.
+    #[inline]
+    fn find(&mut self, line: &[u8]) -> Result<bool> {
+        self.found.clear();
+        let mut delimiters = Delimiters::new(line, 0, self.delimiter);
+        let mut start = 0;
+        while self.found.len() < self.wanted {
+            let end = delimiters.next();
+            push(&mut self.found, (start, end.unwrap_or(line.len())))?;
+            match end {
+                Some(end) => start = end + 1,
+                None => break,
+            }
+        }
+        Ok(self.found.len() == self.wanted)
+    }
+
+    /// Finds the fields without the quotes that are not needed. Returns whether those
+    /// that are written are written as they are, or `None` if this cannot tell what is written.
+    #[inline(never)]
+    fn find_with_quotes(&mut self, line: &[u8]) -> Result<Option<bool>> {
+        self.found.clear();
+        let mut delimiters = Unquoted::new(line, 0, self.delimiter);
+        let (mut start, mut exact, mut ended) = (0, true, false);
+        while self.found.len() < self.wanted {
+            let next = delimiters.next();
+            let end = match next {
+                Some(end) => end,
+                None if delimiters.is_at_the_end() => line.len(),
+                None => return Ok(None),
+            };
+            let mut field = (start, end);
+            if line.get(start) == Some(&b'"') {
+                if end - start < 2 || line[end - 1] != b'"' {
+                    return Ok(None);
+                }
+                // Quotes inside are doubled, or `next` would not have found the end.
+                let is_written = self.is_written.get(self.found.len()).is_none_or(|w| *w);
+                if is_written && !needs_quotes(&line[start + 1..end - 1], self.delimiter) {
+                    field = (start + 1, end - 1);
+                    exact = false;
+                }
+            }
+            push(&mut self.found, field)?;
+            match next {
+                Some(end) => start = end + 1,
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        // A field that is not wanted may be broken.
+        if !ended && Quoting::new(self.delimiter).is_open_after(&line[start..]) {
+            return Ok(None);
+        }
+        let enough = self.columns.is_none() || self.found.len() == self.wanted;
+        Ok(enough.then_some(exact))
+    }
+
+    /// Writes what was found. `exact`: between the fields there are only delimiters.
+    #[inline]
+    fn write(&self, line: &[u8], out: &mut Vec<u8>, exact: bool) -> Result<()> {
+        let mut copy = |i: usize, start: usize, end: usize| -> Result<()> {
+            reserve(out, end - start + 2)?;
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&line[start..end]);
+            Ok(())
+        };
+        if self.columns.is_none() && exact {
+            copy(0, 0, line.len())?;
+        } else if exact {
+            for (i, &(first, last)) in self.runs.iter().enumerate() {
+                copy(i, self.found[first].0, self.found[last].1)?;
+            }
+        } else if let Some(columns) = self.columns {
+            for (i, &column) in columns.iter().enumerate() {
+                copy(i, self.found[column].0, self.found[column].1)?;
+            }
+        } else {
+            for (i, &(start, end)) in self.found.iter().enumerate() {
+                copy(i, start, end)?;
+            }
+        }
+        push(out, b'\n')
+    }
+
+    #[inline(never)]
+    fn copy_slowly(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.fields.split(line, self.delimiter, &InputLimits::UNLIMITED, self.wanted.checked_sub(1))?;
+        let row = self.fields.row(line);
+        match self.columns {
+            Some(columns) => write_record(out, row.project(columns, &mut self.projected)?),
+            None => write_record(out, row),
+        }
+    }
+}
+
+/// Appends `row` as a line of CSV.
+pub(crate) fn write_record(out: &mut Vec<u8>, row: Row<'_>) -> Result<()> {
+    // Every byte may be a quote.
+    reserve(out, row.iter().map(|f| 2 * f.len() + 3).sum::<usize>() + 1)?;
+    for (i, field) in row.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_field(out, field, b',');
+    }
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Whether a reader would split `field` differently without quotes.
+#[inline]
+fn needs_quotes(field: &[u8], delimiter: u8) -> bool {
+    // For a short field, starting a search takes longer than looking at each byte.
+    if field.len() < 32 {
+        field.iter().fold(false, |found, &c| found | (c == b'"') | (c == b'\r') | (c == b'\n') | (c == delimiter))
+    } else {
+        memchr3(b'"', b'\r', b'\n', field).is_some() || memchr(delimiter, field).is_some()
+    }
+}
+
 /// Appends `field`, quoted if a reader would otherwise split it differently.
 pub fn write_field(out: &mut Vec<u8>, field: &[u8], delimiter: u8) {
-    // For a short field, starting a search takes longer than looking at each byte.
-    let plain = if field.len() < 32 {
-        !field.iter().fold(false, |found, &c| found | (c == b'"') | (c == b'\r') | (c == b'\n') | (c == delimiter))
-    } else {
-        memchr3(b'"', b'\r', b'\n', field).is_none() && memchr(delimiter, field).is_none()
-    };
-    if plain {
+    if !needs_quotes(field, delimiter) {
         out.extend_from_slice(field);
         return;
     }
@@ -451,6 +642,38 @@ mod tests {
                     assert_eq!(strings(&fields), want[..want.len().min(stop.map_or(99, |s| s + 1))], "{line} {stop:?}");
                     fields.split_rest(line.as_bytes(), b',').unwrap();
                     assert_eq!(strings(&fields), *want, "{line} {stop:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_record_is_what_its_fields_are() {
+        let columns: [Option<&[usize]>; 8] = [None, Some(&[]), Some(&[0]), Some(&[1, 2]), Some(&[1, 0]), Some(&[0, 0, 1]), Some(&[3, 1, 2, 3]), Some(&[usize::MAX, 1, 2000])];
+        let before = ["".to_string(), "\"a,b\",".to_string(), "x,\"y\",\"\",\"a\"\"b\",".to_string(), "x".repeat(60) + ",", format!("\"{}", "y".repeat(61)), format!("a,\"{}\",", ",".repeat(59))];
+        for (before, columns) in before.iter().flat_map(|b| columns.map(|c| (b, c))) {
+            for delimiter in [b',', b';'] {
+                let mut fields = Fields::default();
+                let mut copier = Copier::new(columns, delimiter).unwrap();
+                for n in 0..6usize.pow(5) {
+                    let mut digits = n;
+                    let line = before.clone() + &String::from_iter((0..5).map(|_| (['a', ',', '"', '\r', '\n', ';'][digits % 6], digits /= 6).0));
+                    let line = line.as_bytes();
+                    // A line break outside quotes ends a record.
+                    if Quoting::new(delimiter).find_end(line).is_some() {
+                        continue;
+                    }
+                    // Try this one, whatever the last one was.
+                    copier.skip = 0;
+                    let (mut want, mut got) = (Vec::new(), Vec::new());
+                    let split = fields.split(line, delimiter, &InputLimits::UNLIMITED, None);
+                    if split.is_ok() {
+                        let row = fields.row(line);
+                        let mut spans = Vec::new();
+                        write_record(&mut want, if let Some(c) = columns { row.project(c, &mut spans).unwrap() } else { row }).unwrap();
+                    }
+                    let end = copier.copy(line, &mut got);
+                    assert_eq!((end, String::from_utf8_lossy(&got)), (split, String::from_utf8_lossy(&want)), "{:?} {columns:?}", String::from_utf8_lossy(line));
                 }
             }
         }

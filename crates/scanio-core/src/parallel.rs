@@ -16,7 +16,7 @@ use std::thread;
 use memchr::memchr;
 
 use crate::aggregate::{Aggregate, Groups};
-use crate::csv::Fields;
+use crate::csv::{write_record, Copier, Fields};
 use crate::counts::{Counts, Frequencies};
 use crate::error::{Error, Result};
 use crate::files::Files;
@@ -30,7 +30,7 @@ use crate::quoting::{Quoting, RecordCount, MAX_MULTILINE};
 use crate::reader::{
     is_blank, open_file, without_cr, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
 };
-use crate::row::{OwnedRow, Row, Span};
+use crate::row::{OwnedRow, Row};
 use crate::stats::{self, ColumnStats};
 use crate::validate::{CheckOptions, Checked, Checker};
 
@@ -777,12 +777,12 @@ impl<'a> Table<'a> {
         Ok(state)
     }
 
-    /// See [`write_rows`].
+    /// See [`write_rows`]. `write` turns a piece into bytes.
     fn write_blocks(
         &self,
         threads: usize,
         block: u64,
-        write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()> + Sync,
+        write: impl Fn(Piece, &mut Vec<u8>) -> Result<()> + Sync,
         mut visit: impl FnMut(&[u8]) -> bool + Send,
     ) -> Result<()> {
         // Not cut yet, so that this does not take long. `is_certain` is set if it is.
@@ -800,7 +800,7 @@ impl<'a> Table<'a> {
             let (changed, next) = (Condvar::new(), AtomicUsize::new(0));
             let worker = || {
                 let _guard = EndOnPanic(&turn, &changed);
-                let (mut out, mut projected) = (Vec::new(), Vec::new());
+                let mut out = Vec::new();
                 while let Some((i, &piece)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, pieces.get(i)?))) {
                     out.clear();
                     let mut range = piece.range;
@@ -810,7 +810,7 @@ impl<'a> Table<'a> {
                         if range.end < range.start {
                             return Err(Error::UnterminatedQuote);
                         }
-                        self.write_piece(cut, &mut out, &mut projected, &write)
+                        write(cut, &mut out)
                     });
                     let mut now = turn.lock().unwrap_or_else(PoisonError::into_inner);
                     while now.piece != i && now.end.is_none() {
@@ -865,21 +865,30 @@ impl<'a> Table<'a> {
         Ok(Piece { range: Range { start: cut(piece.range.start)?, end: cut(piece.range.end)? }, ..piece })
     }
 
-    fn write_piece(
-        &self,
-        piece: Piece,
-        out: &mut Vec<u8>,
-        projected: &mut Vec<Span>,
-        write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()>,
-    ) -> Result<()> {
+    fn write_piece(&self, piece: Piece, out: &mut Vec<u8>, write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()>) -> Result<()> {
         let need = match (&self.options.columns, &self.options.predicates[..]) {
             (None, [_, ..]) => Need::AllAfter(self.last_column([])),
             _ => Need::UpTo(self.options.stop_after_column),
         };
-        self.read(piece, need, (out, projected), |_, _| true, |(out, projected), row| match &self.options.columns {
+        self.read(piece, need, (out, &mut Vec::new()), |_, _| true, |(out, projected), row| match &self.options.columns {
             Some(columns) => write(out, row.project(columns, projected)?),
             None => write(out, row.head(self.visible())),
         })?;
+        Ok(())
+    }
+
+    /// Like `write_piece` with [`write_record`].
+    fn copy_piece(&self, piece: Piece, out: &mut Vec<u8>) -> Result<()> {
+        if self.json.is_some() || self.parts[piece.part].order.is_some() {
+            return self.write_piece(piece, out, write_record);
+        }
+        let copier = Copier::new(self.options.columns.as_deref(), self.options.delimiter())?;
+        if self.options.predicates.is_empty() && !self.options.negate {
+            let Part { file, .. } = &self.parts[piece.part];
+            let mut copier = copier;
+            return file.for_each_record(piece.range, self.options.delimiter(), |line| copier.copy(line, out));
+        }
+        self.read(piece, Need::UpTo(Some(self.last_column([]))), (out, copier), |_, _| true, |(out, copier), row| copier.copy(row.parts().0, out))?;
         Ok(())
     }
 
@@ -1105,20 +1114,36 @@ pub fn write_rows(
     write: impl Fn(&mut Vec<u8>, Row<'_>) -> Result<()> + Sync,
     visit: impl FnMut(&[u8]) -> bool + Send,
 ) -> Result<bool> {
+    write_with(path.as_ref(), options, threads, |table, piece, out| table.write_piece(piece, out, &write), visit)
+}
+
+/// Like [`write_rows`], for CSV with a comma. Faster if the file is CSV too: most rows
+/// are copied without looking at each field.
+pub fn write_csv(path: impl AsRef<Path>, options: &QueryOptions, threads: usize, visit: impl FnMut(&[u8]) -> bool + Send) -> Result<bool> {
+    write_with(path.as_ref(), options, threads, |table, piece, out| table.copy_piece(piece, out), visit)
+}
+
+fn write_with(
+    path: &Path,
+    options: &QueryOptions,
+    threads: usize,
+    write: impl Fn(&Table<'_>, Piece, &mut Vec<u8>) -> Result<()> + Sync,
+    visit: impl FnMut(&[u8]) -> bool + Send,
+) -> Result<bool> {
     if options.limit.is_some() || options.limits != InputLimits::UNLIMITED {
         return Ok(false);
     }
-    let table = Table::open(path.as_ref(), options)?;
+    let table = Table::open(path, options)?;
     let threads = thread_count(threads, table.bytes());
     if threads == 1 || (table.json.is_some() && table.parts.iter().any(|p| p.file.shape != Shape::Lines)) {
         return Ok(false);
     }
-    table.write_blocks(threads, WRITE_BLOCK, write, visit)?;
+    // How much of the input a worker turns into output at once. Every worker has its
+    // output in memory, so with many of them it is less.
+    let block = (2 * 1024 * 1024 / threads as u64).clamp(128 * 1024, 512 * 1024);
+    table.write_blocks(threads, block, |piece, out| write(&table, piece, out), visit)?;
     Ok(true)
 }
-
-/// How much of the input a worker of [`write_rows`] turns into output at once.
-const WRITE_BLOCK: u64 = 1024 * 1024;
 
 /// How much one worker reads before its results are merged.
 const BLOCK: u64 = 8 * 1024 * 1024;
@@ -1402,7 +1427,7 @@ mod tests {
                 assert_eq!(top_k_blocks(&table, 1, 5, true, threads, block), top, "{text:?}");
                 let mut written = Vec::new();
                 let write = |out: &mut Vec<u8>, row: Row<'_>| append(out, format!("{:?}\n", row.to_owned_row()?).as_bytes());
-                let end = table.write_blocks(threads, block, write, |bytes| {
+                let end = table.write_blocks(threads, block, |piece, out| table.write_piece(piece, out, write), |bytes| {
                     written.extend_from_slice(bytes);
                     true
                 });

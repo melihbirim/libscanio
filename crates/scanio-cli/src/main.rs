@@ -285,7 +285,10 @@ fn rows(args: &Args, mut input: Input, mut options: QueryOptions, out: &mut Outp
             names.clear();
             written.is_ok()
         };
-        let done = parallel::write_rows(path, &options, 0, |to, row| out.lines().write(to, row.iter()), visit);
+        let done = match out.lines() {
+            lines if lines.is_csv() => parallel::write_csv(path, &options, 0, visit),
+            lines => parallel::write_rows(path, &options, 0, |to, row| lines.write(to, row.iter()), visit),
+        };
         written?;
         *out.raw() = names;
         if done.map_err(|e| fail_scan(args, "scan", e, q.extra_columns(), None))? {
