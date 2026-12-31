@@ -1,7 +1,7 @@
 //! A borrowed row.
 
 use crate::error::Result;
-use crate::memory::with_room;
+use crate::memory::{reserve, with_room};
 
 /// High bit of [`Span::start`]: the field lives in the side buffer, not in the
 /// record.
@@ -52,6 +52,19 @@ impl<'a> Row<'a> {
     #[inline]
     pub(crate) fn head(&self, n: usize) -> Row<'a> {
         Row { spans: &self.spans[..n.min(self.spans.len())], ..*self }
+    }
+
+    /// The fields in `columns`. A missing one is empty. `spans` is only used for its
+    /// memory.
+    #[inline]
+    pub(crate) fn project<'b>(&self, columns: &[usize], spans: &'b mut Vec<Span>) -> Result<Row<'b>>
+    where
+        'a: 'b,
+    {
+        spans.clear();
+        reserve(spans, columns.len())?;
+        spans.extend(columns.iter().map(|&c| self.spans.get(c).copied().unwrap_or(Span::EMPTY)));
+        Ok(Row { spans, ..*self })
     }
 
     #[inline]

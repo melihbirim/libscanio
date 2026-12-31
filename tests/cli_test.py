@@ -428,6 +428,28 @@ def multiline_checks(d):
         check(f"a quote without an end {args}", (run(path, *args)[0], run("-", *args, stdin=path.read_bytes())[0]), (1, 1))
 
 
+def big_file_checks(d):
+    """A large file is read with every core, a pipe with one. The output is the same."""
+    n = 60_000
+    texts = ["plain", 'a "b"', "x,y", "two\nlines", "é", ""]
+    rows = [[i, texts[i * 7 % 6], i * 31 % 100] for i in range(n)]
+    text = io.StringIO()
+    csv.writer(text, lineterminator="\n").writerows([["id", "text", "n"], *rows])
+    lines = "".join(json.dumps(dict(zip(["id", "text", "n"], row))) + "\n" for row in rows)
+    for name, good, bad in [("big.csv", text.getvalue(), '7,"no end\n'), ("big.ndjson", lines, '{"id":}\n')]:
+        path = d / name
+        path.write_text(good, newline="")
+        for args in [[], ["--columns", "n,text"], ["--where", "n < 5"], ["--format", "ndjson"], ["--format", "ndjson", "--no-header", "--where", "n = 3"], ["--no-header"]]:
+            got = run(path, *args)
+            check(f"{name} {args}", got, run("-", *args, stdin=good.encode()))
+            if not args:
+                want = [["id", "text", "n"], *([str(v) for v in row] for row in rows)]
+                check(f"{name} is what it was", list(csv.reader(io.StringIO(got[1], newline=""))) == want, True)
+        path.write_text(good + bad + ("" if name == "big.csv" else good), newline="")
+        got = run(path)
+        check(f"{name} with a mistake", (got[0], got[1]), (1, run("-", stdin=good.encode())[1]))
+
+
 def both(d, text, *args):
     """Runs on a file and on a pipe, which must say the same."""
     (d / "x.json").write_bytes(text.encode())
@@ -615,6 +637,7 @@ if __name__ == "__main__":
         shape_checks(Path(directory))
         several_checks(Path(directory))
         multiline_checks(Path(directory))
+        big_file_checks(Path(directory))
         damaged_json_checks(Path(directory), random.Random(seed), 150)
         live_check()
         terminal_check(Path(directory))
