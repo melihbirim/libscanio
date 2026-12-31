@@ -406,6 +406,14 @@ def several_checks(d):
             check("more files than can be open at once", (p.returncode, p.stdout, p.stderr), (0, want, ""))
 
 
+def multiline_checks(d):
+    text = b'id,name,kind\n1,"ACME,\nInc.",6\n2,other,6\n'
+    path = d / "multi.csv"
+    path.write_bytes(text)
+    for args in [["--count"], ["--count", "--where", "kind = 6"], []]:
+        check(f"line break in quotes {args}", (run(path, *args)[0], run("-", *args, stdin=text)[0]), (1, 1))
+
+
 def both(d, text, *args):
     """Runs on a file and on a pipe, which must say the same."""
     (d / "x.json").write_bytes(text.encode())
@@ -592,6 +600,7 @@ if __name__ == "__main__":
         fixed_checks(Path(directory))
         shape_checks(Path(directory))
         several_checks(Path(directory))
+        multiline_checks(Path(directory))
         damaged_json_checks(Path(directory), random.Random(seed), 150)
         live_check()
         terminal_check(Path(directory))

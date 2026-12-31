@@ -11,6 +11,7 @@ use crate::json::decode_string;
 use crate::limits::InputLimits;
 use crate::memory::{append, push, zeroed};
 use crate::mistake::{find_mistake, Mistake};
+use crate::quoting::RecordCount;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -727,23 +728,33 @@ impl ChunkReader {
         }
     }
 
-    /// Consumes the rest of the input and counts its lines.
-    pub(crate) fn count_lines(&mut self, blank: Blank) -> Result<usize> {
-        let mut lines = LineCount::new(blank);
+    /// Consumes the rest of the input and counts its lines with text.
+    pub(crate) fn count_lines(&mut self) -> Result<usize> {
+        let mut lines = LineCount::default();
+        self.for_each_chunk(|chunk| lines.add(chunk))?;
+        Ok(lines.total())
+    }
+
+    /// Consumes the rest of the input, from the start of a CSV record on, and
+    /// counts its records.
+    pub(crate) fn count_records(&mut self, delimiter: u8) -> Result<usize> {
+        let mut records = RecordCount::new(delimiter);
+        self.for_each_chunk(|chunk| records.add(chunk))?;
+        records.total()
+    }
+
+    /// Calls `f` with the rest of the input.
+    fn for_each_chunk(&mut self, mut f: impl FnMut(&[u8])) -> Result<()> {
         loop {
             if self.pos >= self.len {
                 if self.eof {
-                    break;
+                    return Ok(());
                 }
                 self.fill()?;
-                if self.len == 0 {
-                    break;
-                }
             }
-            lines.add(self.pending());
+            f(self.pending());
             self.pos = self.len;
         }
-        Ok(lines.total())
     }
 }
 
@@ -752,33 +763,17 @@ pub(crate) fn first_text(data: &[u8]) -> Option<usize> {
     data.iter().position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
-/// Whether lines with nothing but white space count.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Blank {
-    Count,
-    Skip,
-}
-
-/// Counts lines over a run of chunks. A last line without a newline counts.
+/// Counts lines with text over a run of chunks. A last line without a newline
+/// counts.
+#[derive(Default)]
 pub(crate) struct LineCount {
-    blank: Blank,
     lines: usize,
-    /// The current line has started, or, without blank lines, has text.
+    /// The current line has text.
     unfinished: bool,
 }
 
 impl LineCount {
-    pub(crate) fn new(blank: Blank) -> LineCount {
-        LineCount { blank, lines: 0, unfinished: false }
-    }
-
     pub(crate) fn add(&mut self, mut data: &[u8]) {
-        let Some(&last) = data.last() else { return };
-        if self.blank == Blank::Count {
-            self.lines += memchr::memchr_iter(b'\n', data).count();
-            self.unfinished = last != b'\n';
-            return;
-        }
         while let Some(n) = memchr(b'\n', data) {
             self.lines += (self.unfinished || !is_blank(&data[..n])) as usize;
             self.unfinished = false;
