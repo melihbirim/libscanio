@@ -112,18 +112,20 @@ that `--no-header` leaves out.
 
 Next to other commands, on 1M taxi rows (4-core Linux VM, Intel Xeon 2.10 GHz):
 
-| | scanio | jq | qsv | DuckDB |
-|---|---|---|---|---|
-| count with a filter, 425 MB CSV | **0.066 s** | – | – | 0.423 s |
-| how often each value occurs, same CSV | **0.090 s** | – | 1.4 s, 0.28 s with an index | 0.459 s |
-| statistics of every column, same CSV | **0.770 s** | – | 3.2 s, 0.83 s with an index | 2.0 s |
-| count with a filter, 1.4 GB NDJSON | **0.246 s** | 17.2 s | – | 0.616 s |
-| how often each value occurs, same NDJSON | **0.296 s** | 20.9 s | – | 0.636 s |
+| | scanio | jq | qsv | zsv | DuckDB |
+|---|---|---|---|---|---|
+| count with a filter, 425 MB CSV | **0.064 s** | – | – | 0.373 s | 0.418 s |
+| 2 columns of every row, same CSV | 0.083 s | – | 0.526 s | **0.076 s** | 0.553 s |
+| how often each value occurs, same CSV | **0.081 s** | – | 1.3 s, 0.29 s with an index | 0.698 s | 0.448 s |
+| statistics of every column, same CSV | **0.683 s** | – | 3.4 s, 0.76 s with an index | 79 s | 1.9 s |
+| count with a filter, 1.4 GB NDJSON | **0.246 s** | 17.2 s | – | – | 0.616 s |
+| how often each value occurs, same NDJSON | **0.296 s** | 20.9 s | – | – | 0.636 s |
 
-qsv counts rows faster once it has an index. Take jq to change the shape of
+qsv counts rows faster once it has an index, and zsv is faster at taking a few
+columns out of a CSV file, most of all with many quotes. Take jq to change the shape of
 JSON, qsv for its many CSV commands, DuckDB for SQL, joins and Parquet, and
 `scanio` for a quick question about a large file or a pipe.
-[Every number and command](docs/BENCHMARKS.md#in-the-terminal-jq-qsv-and-duckdb).
+[Every number and command](docs/BENCHMARKS.md#in-the-terminal-jq-qsv-zsv-and-duckdb).
 
 Several files are read as one table, in the order given. CSV files must have the
 same columns, in any order: they are matched by name, and another set of columns
