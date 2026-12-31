@@ -148,9 +148,9 @@ impl Scanner {
             return Err(e);
         }
         if !self.options.limits.enabled() {
-            let mut n = self.reader.count_lines(crate::reader::Blank::Count)?;
+            let mut n = self.reader.count_records(self.options.delimiter)?;
             while self.next_file()? {
-                n += self.reader.count_lines(crate::reader::Blank::Count)?;
+                n += self.reader.count_records(self.options.delimiter)?;
             }
             return Ok(n);
         }

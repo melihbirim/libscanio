@@ -10,7 +10,7 @@ use crate::json::{JsonFields, JsonHeader};
 use crate::limits::InputLimits;
 use crate::memory::copy;
 use crate::mistake::Mistake;
-use crate::reader::{is_blank, Blank, ChunkReader, Record, Shape, DEFAULT_CHUNK_SIZE};
+use crate::reader::{is_blank, ChunkReader, Record, Shape, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 use crate::syntax::is_object;
 
@@ -253,7 +253,7 @@ impl NdjsonScanner {
         }
         loop {
             if self.shape == Shape::Lines {
-                n += self.reader.count_lines(Blank::Skip)?;
+                n += self.reader.count_lines()?;
             } else {
                 while self.reader.next_object(&self.limits)?.is_some() {
                     n += 1;

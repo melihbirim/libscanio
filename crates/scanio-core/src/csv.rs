@@ -208,7 +208,7 @@ impl<'a> Delimiters<'a> {
     }
 }
 
-const BLOCK: usize = 64;
+pub(crate) const BLOCK: usize = 64;
 
 /// Bit `i` is set if `line[at + i]` is `byte`. `at` is inside the line.
 #[inline(always)]
@@ -229,7 +229,7 @@ fn find_in_block(line: &[u8], at: usize, byte: u8) -> u64 {
 ///
 /// Compilers turn 16 bytes at a time into one comparison where the CPU can.
 #[inline(always)]
-fn equal_bytes(block: &[u8; BLOCK], byte: u8) -> u64 {
+pub(crate) fn equal_bytes(block: &[u8; BLOCK], byte: u8) -> u64 {
     let mut found = 0;
     for (i, bytes) in block.as_chunks::<16>().0.iter().enumerate() {
         let mut equal = 0u16;

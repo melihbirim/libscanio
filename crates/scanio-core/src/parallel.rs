@@ -26,8 +26,9 @@ use crate::memory::{append, push, reserve, with_room, zeroed};
 use crate::number::parse_numeric;
 use crate::order::{Best, Unsorted};
 use crate::query::{matches, Format, Query, QueryOptions};
+use crate::quoting::RecordCount;
 use crate::reader::{
-    is_blank, open_file, without_cr, Blank, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
+    is_blank, open_file, without_cr, ChunkReader, Gap, LineCount, ObjectScan, Shape, BOM, DEFAULT_CHUNK_SIZE,
 };
 use crate::row::{OwnedRow, Row};
 use crate::stats::{self, ColumnStats};
@@ -346,7 +347,7 @@ pub fn count_rows(path: impl AsRef<Path>, threads: usize) -> Result<usize> {
 fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<usize> {
     let format = options.format.unwrap_or_else(|| Format::of(path));
     if !options.more_files.is_empty() {
-        let one = QueryOptions { format: Some(format), at: options.at.clone(), ..Default::default() };
+        let one = QueryOptions { format: Some(format), delimiter: options.delimiter, at: options.at.clone(), ..Default::default() };
         let table = Table::open(path, options)?;
         // Without a line in it a file has no rows here.
         let count = |part: &Part| match count_rows_as(&part.file.path, &one, threads) {
@@ -376,7 +377,15 @@ fn count_rows_as(path: &Path, options: &QueryOptions, threads: usize) -> Result<
     let threads = thread_count(threads, file.size);
     let ranges = file.split_lines(file.start, threads)?;
     let lines = sum(run(&ranges, threads, |range| {
-        let mut lines = LineCount::new(if format == Format::Csv { Blank::Count } else { Blank::Skip });
+        if format == Format::Csv {
+            let mut records = RecordCount::new(options.delimiter());
+            file.for_each_chunk(range, |chunk| {
+                records.add(chunk);
+                Ok(())
+            })?;
+            return records.total();
+        }
+        let mut lines = LineCount::default();
         file.for_each_chunk(range, |chunk| {
             lines.add(chunk);
             Ok(())

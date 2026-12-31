@@ -23,6 +23,7 @@ mod number;
 mod order;
 pub mod parallel;
 mod query;
+mod quoting;
 mod reader;
 mod row;
 mod scanner;
