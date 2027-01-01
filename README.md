@@ -206,12 +206,21 @@ follows it. Anything else is an `InvalidJson` error, in a plain `count()` too. `
 Input has to be a file: a pipe is a `NotAFile` error. CSV lines end with `\n` or
 `\r\n`. With `\r` alone, as on old Macs, it is an `UnsupportedLineEnding` error.
 
+CSV that is not quite right: blank lines before the header are skipped, and later
+ones are rows with one empty field. Text after a closing quote is kept, so `"a"b` is
+`ab`, and validation reports it as `text_after_quote`. A quote that does not end is
+an `UnterminatedQuote` error.
+
 ## Filters
 
 `column OP value`, joined with ` AND `. `OP` is one of `=`, `!=`, `>`, `>=`, `<`,
 `<=`, or `IN (a, b)`. Values are written without quotes, and `city =` finds empty
 values. `==`, `<>`, quoted values and `OR` are errors. To compare with a value
 that starts with `=`, `<` or `>`, put a space before it: `a = =x`.
+
+With `>`, `>=`, `<` and `<=`, a number is compared with numbers only: `amount > 4`
+does not find `5abc` or an empty value, and `day >= 2024` finds no dates. Write
+`day >= 2024-01-01` for those: any other value is compared as text.
 
 ## The rows a filter rejects
 

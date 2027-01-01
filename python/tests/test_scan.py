@@ -391,6 +391,16 @@ VAL_SCHEMA = {
     "amount": {"type": "float", "min": 0},
     "status": {"one_of": ["new", "paid", "shipped"]},
 }
+untidy = os.path.join(tempfile.mkdtemp(), "untidy.csv")
+with open(untidy, "w") as f:
+    f.write('\n\na,b\n1,"x"tail\n2,5abc\n3,7\n')
+check("untidy CSV: blank lines first, text after a quote is kept",
+      libscanio.scan_array(untidy), [("1", "xtail"), ("2", "5abc"), ("3", "7")])
+check("untidy CSV: text is neither more nor less than a number",
+      [libscanio.count(untidy, where=w) for w in ("b > 4", "b <= 9", "b != 7")], [1, 1, 2])
+check("untidy CSV: text after a quote is reported",
+      libscanio.validate_report(untidy, {"a": {"type": "integer"}}).counts, {"text_after_quote": 1})
+
 try:
     r = libscanio.validate_report(VAL_P, VAL_SCHEMA)
     check("validate: row totals", (r.rows_total, r.rows_valid, r.rows_invalid), (3, 1, 2))

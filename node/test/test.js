@@ -409,6 +409,19 @@ async function main() {
   // test checks the two against each other directly.
   const valPath = path.join(os.tmpdir(), `libscanio_validate_${process.pid}.csv`);
   fs.writeFileSync(valPath, 'id,name,amount,status\n1,Alice,100,new\nx,Bob,-5,bogus\n3,,20,paid\n');
+  const untidy = `${valPath}.untidy.csv`;
+  fs.writeFileSync(untidy, '\n\na,b\n1,"x"tail\n2,5abc\n3,7\n');
+  try {
+    check('untidy CSV: blank lines first, text after a quote is kept', libscanio.scanArray(untidy),
+      [['1', 'xtail'], ['2', '5abc'], ['3', '7']]);
+    check('untidy CSV: text is neither more nor less than a number',
+      ['b > 4', 'b <= 9', 'b != 7'].map((where) => libscanio.count(untidy, where)), [1, 1, 2]);
+    check('untidy CSV: text after a quote is reported',
+      libscanio.validate(untidy, { a: { type: 'integer' } }).counts, { text_after_quote: 1 });
+  } finally {
+    fs.unlinkSync(untidy);
+  }
+
   const valSchema = {
     id: { type: 'integer', required: true },
     name: { required: true },

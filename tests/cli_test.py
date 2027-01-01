@@ -406,6 +406,71 @@ def several_checks(d):
             check("more files than can be open at once", (p.returncode, p.stdout, p.stderr), (0, want, ""))
 
 
+def untidy_checks(d):
+    """CSV that other programs read in different ways."""
+    def both(name, text, *args):
+        path = d / "untidy.csv"
+        path.write_bytes(text)
+        got = run(path, *args)
+        check(f"{name}: a pipe is like a file", run("-", *args, stdin=text), got)
+        return got
+
+    # Python's csv reads text after a closing quote in the same way.
+    r = random.Random(5)
+    schema = d / "untidy.json"
+    schema.write_text('{"a": {"type": "string"}}')
+    for n in [5] * 200 + [60_000] * 3:
+        pieces = ['x', '"', '""', ',', ' ', '"a"', '"a,b"', 'tail', '1']
+        lines = ["".join(r.choices(pieces, k=r.randint(1, 8))) for _ in range(n)]
+        lines = [line for line in lines if len(next(csv.reader([line + "\n"]))) <= 3 and closed(line)]
+        text = "a,b,c\n" + "".join(line + "\n" for line in lines)
+        rows = [next(csv.reader([line])) for line in lines]
+        for args, want in [([], rows), (["--columns", "b,a"], [[(row + [""])[1], row[0]] for row in rows]),
+                           (["--where", "a = atail"], [row for row in rows if row[0] == "atail"])]:
+            code, out, err = both("text after a quote", text.encode(), *args)
+            check(f"text after a quote {args}", (code, parse(out)[1:], err), (0, want, ""))
+    tail = b'a,b\n1,"x"tail\n2,"y"\n3,"p""q"r\n'
+    check("text after a quote is kept", both("tail", tail), (0, 'a,b\n1,xtail\n2,y\n3,"p""qr"\n', ""))
+    report = json.loads(both("tail", tail, "--validate", schema)[1])
+    check("text after a quote is reported", (report["counts"], [(e["row"], e["column"], e["value"]) for e in report["errors"]]),
+          ({"text_after_quote": 2}, [(1, 1, "xtail"), (3, 1, 'p"qr')]))
+    check("rows without text after a quote", both("tail", tail, "--validate", schema, "--valid")[1], "a,b\n2,y\n")
+
+    for rows in [b"1,x\n\n2,y\n", b"1,x\n\n2,y\n" + b"3,z\n" * 1_000_000]:
+        for start in [b"\n", b"\r\n", b"\n\r\n\n", b"\xef\xbb\xbf\n", b"\n" * 70_000, b"\r\n" * 40_000]:
+            plain, blank = b"a,b\n" + rows, start + b"a,b\n" + rows
+            for args in [["--count"], ["--columns", "b", "--limit", 3], ["--count", "--where", "b = y"], ["stats"]]:
+                if args == ["stats"]:
+                    got = [run("stats", "-", stdin=text) for text in (plain, blank)]
+                else:
+                    got = [both("blank lines", text, *args) for text in (plain, blank)]
+                check(f"{len(start)} bytes of blank lines first {args}", got[1], got[0])
+    check("a blank line is a row", both("blank", b"a,b\n1,x\n\n2,y\n", "--count")[1], "3\n")
+    check("only blank lines", run("-", stdin=b"\n\r\n")[::2], (1, "scanio: cannot open -: EmptyFile\n"))
+    (d / "u1.csv").write_bytes(b"\n\na,b\n1,2\n")
+    (d / "u2.csv").write_bytes(b"\r\nb,a\r\n3,4\r\n")
+    (d / "u3.csv").write_bytes(b"\n\n")
+    check("blank lines in several files", run(d / "u3.csv", d / "u1.csv", d / "u3.csv", d / "u2.csv"), (0, "a,b\n1,2\n4,3\n", ""))
+
+    numbers = b"a,b\n1,5abc\n2,7\n3,\n4,abc\n5,-1e3\n"
+    for where, want in [("b > 4", "2"), ("b >= 7", "2"), ("b < 6", "5"), ("b <= -1000", "5"), ("b != 7", "1345"), ("b = 7.0", "2"), ("b > abb", "4"), ("b IN (7, abc)", "24")]:
+        for negate in [], ["--not"]:
+            ids = [i for i in "12345" if (i in want) != bool(negate)]
+            check(f"{where} {negate}", both(where, numbers, "--where", where, "--columns", "a", "--no-header", *negate), (0, "".join(i + "\n" for i in ids), ""))
+
+    names = b'"a,1",b,"c ""d"""\n1,2,3\n'
+    for columns, want in [('"a,1"', "1"), ('b,"a,1"', "2,1"), (' "a,1" , b ,c "d"', "1,2,3"), ('"c ""d""","b"', "3,2")]:
+        check(f"--columns {columns}", both("names", names, "--columns", columns, "--no-header"), (0, want + "\n", ""))
+    for columns in ['"a,1', '"b"x', '"b""']:
+        check(f"--columns {columns}", both("names", names, "--columns", columns), (2, "", "scanio: bad --columns: a quote that does not enclose a name\n"))
+    check("--columns a,1", both("names", names, "--columns", "a,1"), (2, "", "scanio: bad --columns: UnknownColumn\n"))
+
+
+def closed(line):
+    """Whether no quoted field goes on after the line."""
+    return len(list(csv.reader([line + "\n", "x\n"]))) == 2
+
+
 def multiline_checks(d):
     text = b'id,name,kind\n1,"ACME,\nInc.",6\n2,other,6\n'
     path = d / "multi.csv"
@@ -637,6 +702,7 @@ if __name__ == "__main__":
         shape_checks(Path(directory))
         several_checks(Path(directory))
         multiline_checks(Path(directory))
+        untidy_checks(Path(directory))
         big_file_checks(Path(directory))
         damaged_json_checks(Path(directory), random.Random(seed), 150)
         live_check()
