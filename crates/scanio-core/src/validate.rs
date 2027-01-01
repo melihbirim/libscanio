@@ -37,11 +37,12 @@ pub enum ErrorKind {
     TooShort,
     TooLong,
     NotInSet,
+    TextAfterQuote,
 }
 
 impl ErrorKind {
     /// In the order of [`Report::counts`].
-    pub const ALL: [ErrorKind; 9] = [
+    pub const ALL: [ErrorKind; 10] = [
         ErrorKind::TooFewFields,
         ErrorKind::TooManyFields,
         ErrorKind::MissingRequired,
@@ -51,6 +52,7 @@ impl ErrorKind {
         ErrorKind::TooShort,
         ErrorKind::TooLong,
         ErrorKind::NotInSet,
+        ErrorKind::TextAfterQuote,
     ];
 
     pub fn name(self) -> &'static str {
@@ -64,6 +66,7 @@ impl ErrorKind {
             ErrorKind::TooShort => "too_short",
             ErrorKind::TooLong => "too_long",
             ErrorKind::NotInSet => "not_in_set",
+            ErrorKind::TextAfterQuote => "text_after_quote",
         }
     }
 }
@@ -321,6 +324,9 @@ impl Checker {
             errors.push(RowError { column: None, kind: ErrorKind::TooFewFields });
         } else if row.len() > self.n_columns {
             errors.push(RowError { column: None, kind: ErrorKind::TooManyFields });
+        }
+        for column in row.with_text_after_quote() {
+            push(errors, RowError { column: Some(column), kind: ErrorKind::TextAfterQuote })?;
         }
         for rule in &self.rules {
             reserve(errors, ErrorKind::ALL.len())?;

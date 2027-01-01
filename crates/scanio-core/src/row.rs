@@ -7,6 +7,9 @@ use crate::memory::{reserve, with_room};
 /// record.
 const ALT: usize = 1 << (usize::BITS - 1);
 
+/// The next bit: text followed the closing quote. Only for fields in the side buffer.
+const TEXT_AFTER_QUOTE: usize = 1 << (usize::BITS - 2);
+
 /// Where one field is.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Span {
@@ -25,6 +28,10 @@ impl Span {
     #[inline]
     pub(crate) fn alt(start: usize, end: usize) -> Span {
         Span { start: start | ALT, len: end - start }
+    }
+
+    pub(crate) fn with_text_after_quote(self) -> Span {
+        Span { start: self.start | TEXT_AFTER_QUOTE, ..self }
     }
 }
 
@@ -87,9 +94,17 @@ impl<'a> Row<'a> {
         if s.start & ALT == 0 {
             &self.line[s.start..s.start + s.len]
         } else {
-            let start = s.start & !ALT;
+            let start = s.start & !(ALT | TEXT_AFTER_QUOTE);
             &self.alt[start..start + s.len]
         }
+    }
+
+    /// The fields that go on after their closing quote, as in `"a"b`.
+    #[inline]
+    pub(crate) fn with_text_after_quote(&self) -> impl Iterator<Item = usize> + '_ {
+        // Such a field is in the side buffer.
+        let spans = if self.alt.is_empty() { &[] } else { self.spans };
+        spans.iter().enumerate().filter(|(_, s)| s.start & ALT != 0 && s.start & TEXT_AFTER_QUOTE != 0).map(|(i, _)| i)
     }
 
     #[inline]

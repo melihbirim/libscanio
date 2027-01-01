@@ -2,7 +2,7 @@
 typedef struct { size_t column; Slice name, rule, value; uint64_t row; } ApiFailure;
 typedef int (*ApiEmit)(void *, const Slice *, size_t, const ApiFailure *, size_t, uint64_t, double, int);
 typedef struct { uint64_t count; double sum, min, max, avg; int has_values; } ApiAgg;
-typedef struct { uint64_t total, valid, invalid, errors; int truncated; uint64_t counts[9]; } ApiReport;
+typedef struct { uint64_t total, valid, invalid, errors; int truncated; uint64_t counts[10]; } ApiReport;
 typedef struct { uint64_t total, valid, invalid, errors; } ApiStats;
 extern void *py_query_open(const char *,size_t,const char *,size_t,char *);
 extern void py_query_close(void *);
@@ -290,9 +290,9 @@ static PyObject *api_report(PyObject *self,PyObject *args){
     PyObject *errors=PyList_New(0);if(!errors)return NULL;
     ApiBuild b={h,errors,0};char err[256]={0};ApiReport r;
     if(py_validator_report(h->ptr,max,&r,&b,api_emit,err)<0){Py_DECREF(errors);return api_error(err);}
-    const char *keys[]={"too_few_fields","too_many_fields","missing_required","bad_type","below_min","above_max","too_short","too_long","not_in_set"};
+    const char *keys[]={"too_few_fields","too_many_fields","missing_required","bad_type","below_min","above_max","too_short","too_long","not_in_set","text_after_quote"};
     PyObject *counts=PyDict_New();if(!counts){Py_DECREF(errors);return NULL;}
-    for(size_t i=0;i<9;i++)if(r.counts[i]){
+    for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++)if(r.counts[i]){
         PyObject *n=PyLong_FromUnsignedLongLong(r.counts[i]);int rc=n ? PyDict_SetItemString(counts,keys[i],n) : -1;
         Py_XDECREF(n);if(rc<0){Py_DECREF(counts);Py_DECREF(errors);return NULL;}
     }
