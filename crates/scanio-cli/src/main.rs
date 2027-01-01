@@ -134,6 +134,39 @@ fn main() -> ExitCode {
     }
 }
 
+/// The names in a comma-separated list. One with a comma is in double quotes, as in
+/// CSV: `a,"b,c"`. `None` if a quote is not at the start and the end of a name.
+fn split_names(list: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    let mut rest = list;
+    loop {
+        rest = trim(rest);
+        let mut name = Vec::new();
+        if let [b'"', after @ ..] = rest {
+            rest = after;
+            loop {
+                let quote = rest.iter().position(|&c| c == b'"')?;
+                name.extend_from_slice(&rest[..quote]);
+                rest = &rest[quote + 1..];
+                let [b'"', after @ ..] = rest else { break };
+                name.push(b'"');
+                rest = after;
+            }
+            rest = trim(rest);
+        } else {
+            let end = rest.iter().position(|&c| c == b',').unwrap_or(rest.len());
+            name.extend_from_slice(trim(&rest[..end]));
+            rest = &rest[end..];
+        }
+        names.push(name);
+        match rest {
+            [] => return Some(names),
+            [b',', after @ ..] => rest = after,
+            _ => return None,
+        }
+    }
+}
+
 /// The file or pipe, open and with its column names.
 struct Input {
     source: Source,
@@ -171,10 +204,9 @@ impl Input {
 
     /// The columns of a comma-separated list.
     fn columns(&mut self, list: &[u8]) -> Result<Vec<usize>, Failure> {
-        list.split(|&c| c == b',')
-            .map(|name| self.names.resolve(trim(name)))
-            .collect::<Result<_, _>>()
-            .map_err(|e| fail(2, format!("bad --columns: {e}")))
+        let names = split_names(list).ok_or_else(|| fail(2, "bad --columns: a quote that does not enclose a name"))?;
+        let found: Result<_, _> = names.iter().map(|name| self.names.resolve(name)).collect();
+        found.map_err(|e| fail(2, format!("bad --columns: {e}")))
     }
 
     fn column(&mut self, what: &str, name: &[u8]) -> Result<usize, Failure> {
