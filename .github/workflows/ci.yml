@@ -65,6 +65,9 @@ jobs:
       - name: Command line test
         run: python tests/cli_test.py
 
+      - name: Files of zsv's tests
+        run: python tests/zsv_test.py
+
       - name: Playground build and test
         if: matrix.os == 'ubuntu-latest'
         run: |

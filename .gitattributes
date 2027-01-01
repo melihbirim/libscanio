@@ -1,0 +1,2 @@
+# Their line ends are what is tested.
+tests/zsv/** -text
