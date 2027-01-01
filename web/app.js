@@ -12,6 +12,8 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 /** name → { blob, sample, columns } */
 const files = new Map();
 let busy = false, ready = false, output = null;
+/** Files that came while the page was not ready or a command was running. */
+let waiting = [];
 
 // ---------- the worker ----------
 
@@ -52,6 +54,7 @@ function setBusy(on) {
   for (const id of ["run", "sample-csv", "sample-json"]) $(id).disabled = on || !ready;
   $("cancel").hidden = true;
   if (on) setTimeout(() => { $("cancel").hidden = !busy; }, 500);
+  else if (ready && waiting.length) loadFiles([]);
 }
 
 /** Runs `f` with the buttons off, and shows what goes wrong. */
@@ -74,6 +77,13 @@ async function add(name, blob, sample = false) {
 }
 
 async function loadFiles(list) {
+  waiting.push(...list);
+  if (busy || !ready) {
+    $("load-status").textContent = ready ? "Will be loaded after this command." : "Will be loaded when the page is ready.";
+    return;
+  }
+  list = waiting;
+  waiting = [];
   let last;
   await working(async () => {
     for (const file of list) { await add(file.name, file); last = file.name; }
@@ -280,4 +290,4 @@ addEventListener("drop", (e) => {
 });
 
 renderExamples();
-startWorker().then(() => setBusy(false), (e) => showMessage(`The playground could not start: ${e.message}`, true));
+startWorker().then(() => setBusy(false), (e) => { $("load-status").textContent = ""; showMessage(`The playground could not start: ${e.message}`, true); });
