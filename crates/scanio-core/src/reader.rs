@@ -670,6 +670,16 @@ impl ChunkReader {
         }
     }
 
+    /// The next line that is not blank, for the header of a CSV file.
+    pub(crate) fn first_csv_line(&mut self, limits: &InputLimits) -> Result<Option<Record>> {
+        loop {
+            match self.next_line(limits)? {
+                Some(line) if self.get(line).is_empty() => {}
+                line => return Ok(line),
+            }
+        }
+    }
+
     /// The line that [`ChunkReader::next_line`] returned last ends inside quotes:
     /// the whole CSV record that it starts.
     #[cold]
