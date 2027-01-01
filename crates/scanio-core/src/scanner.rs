@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::files::NextFile;
 use crate::limits::InputLimits;
 use crate::memory::copy;
+use crate::quoting::has_lone_cr;
 use crate::reader::{ChunkReader, Record, DEFAULT_CHUNK_SIZE};
 use crate::row::Row;
 
@@ -29,13 +30,6 @@ impl Default for ScannerOptions {
             stop_after_column: None,
         }
     }
-}
-
-/// Whether text follows a carriage return outside quotes. Then the lines of the
-/// file end with that alone, and all of them would be one header.
-fn has_lone_cr(header: &[u8]) -> bool {
-    let end = header.iter().rposition(|&c| c != b'\r').map_or(0, |i| i + 1);
-    memchr::memchr_iter(b'\r', &header[..end]).any(|i| memchr::memchr_iter(b'"', &header[..i]).count() % 2 == 0)
 }
 
 /// Splits the record that starts with `line`, the last one read. If a quoted field
@@ -85,7 +79,8 @@ impl Scanner {
 
     pub(crate) fn start(mut reader: ChunkReader, options: ScannerOptions) -> Result<Scanner> {
         let line = reader.first_csv_line(&options.limits)?.ok_or(Error::EmptyFile)?;
-        if has_lone_cr(reader.get(line)) {
+        // If lines end with that alone, all of them are one, and its quotes say nothing.
+        if has_lone_cr(reader.get(line), options.delimiter) {
             return Err(Error::UnsupportedLineEnding);
         }
         let mut fields = Fields::default();

@@ -24,7 +24,7 @@ errors! {
     EmptyFile,
     // A pipe or a device. Input is read more than once.
     NotAFile,
-    // Lines that end with a carriage return alone.
+    // A carriage return outside quotes that no line break follows.
     UnsupportedLineEnding,
     // CSV files that are read as one table.
     ColumnsDiffer,
