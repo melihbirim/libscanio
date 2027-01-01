@@ -436,6 +436,28 @@ def untidy_checks(d):
           ({"text_after_quote": 2}, [(1, 1, "xtail"), (3, 1, 'p"qr')]))
     check("rows without text after a quote", both("tail", tail, "--validate", schema, "--valid")[1], "a,b\n2,y\n")
 
+    # The rows before one that is wrong are written, however few are left of them.
+    for n in [0, 1, 3, 200_000]:
+        rows = "1,x\n" * n
+        table = "a  b\n-  -\n" + "1  x\n" * n if n else ""
+        objects = '{"a":"1","b":"x"}\n' * n
+        for name, text, error in [("late.csv", "a,b\n" + rows + '1,"x\n', "UnterminatedQuote\n"),
+                                  ("late.ndjson", '{"a":1,"b":"x"}\n' * n + "{oops\n", None)]:
+            if n == 0 and name == "late.ndjson":
+                continue
+            (d / name).write_text(text)
+            for args, want in [([], "a,b\n" + rows), (["--limit", "900000"], "a,b\n" + rows), (["--no-header"], rows), (["--where", "a = 1"], "a,b\n" + rows),
+                               (["--validate", schema, "--valid"], "a,b\n" + rows), (["--format", "table", "--limit", "900000"], table),
+                               (["--format", "ndjson"], objects), (["--count"], ""), (["--validate", schema], ""), (["--group-by", "a", "--agg", "a"], "")]:
+                if name == "late.ndjson" and args == ["--count"]:
+                    continue  # It does not read the rows.
+                for path, stdin in [(d / name, None), ("-", text.encode())]:
+                    code, out, err = run(path, *args, stdin=stdin)
+                    check(f"rows before an error, {path} {n} {args}", (code, out), (1, want))
+                    check(f"and the error, {path} {n} {args}", err.endswith(error) if error else f"InvalidJson: line {n + 1}: " in err, True)
+    (d / "typo.ndjson").write_text('{"a":1}\n' * 3)
+    check("no rows if the request was wrong", run(d / "typo.ndjson", "--columns", "nope"), (2, "", "scanio: scan failed: UnknownColumn: 'nope'\n"))
+
     # A CR alone ends a row in other programs. In quotes it is part of the value.
     many = b'1,"x\ry"\r\n2,z\n' * 200_000
     second = d / "second.csv"
@@ -443,9 +465,8 @@ def untidy_checks(d):
     for name, rows in [("first", b"1,x\r2,y\n" + many), ("middle", many + b"1,x\r2,y\n" + many), ("last", many + b"1,x\r2,y"), ("few", b"1,x\r2,y\r\n")]:
         for args in [[], ["--count"], ["--columns", "a"], ["--where", "a = 1"], ["--where", "a = 1", "--count"], ["--format", "ndjson"],
                      ["--group-by", "a", "--agg", "b"], ["--validate", schema], ["--validate", schema, "--valid"]]:
-            (d / "untidy.csv").write_bytes(b"a,b\n" + rows)
-            for code, _, err in [run(d / "untidy.csv", *args), run("-", *args, stdin=b"a,b\n" + rows)]:
-                check(f"a CR alone, {name} {args}", (code, err[:8], err.split(": ")[-1]), (1, "scanio: ", "UnsupportedLineEnding\n"))
+            code, _, err = both(name, b"a,b\n" + rows, *args)
+            check(f"a CR alone, {name} {args}", (code, err[:8], err.split(": ")[-1]), (1, "scanio: ", "UnsupportedLineEnding\n"))
         for args in [["stats", d / "untidy.csv"], ["freq", d / "untidy.csv", "b"], ["top", d / "untidy.csv", "a"], [second, d / "untidy.csv"], [second, d / "untidy.csv", "--count"]]:
             code, _, err = run(*args)
             check(f"a CR alone, {name} {args}", (code, err[:8], err.split(": ")[-1]), (1, "scanio: ", "UnsupportedLineEnding\n"))

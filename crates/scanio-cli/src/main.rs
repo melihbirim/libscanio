@@ -260,8 +260,26 @@ fn run(args: &Args) -> Result<u8, Failure> {
     if args.limit.is_some() {
         out.without_limit();
     }
-    let code = match args.validate {
-        Some(schema) => validate(args, schema, &mut out)?,
+    let code = match write_result(args, &mut out) {
+        Ok(code) => code,
+        Err(e) => {
+            // The rows before the one that is wrong. If the request was wrong, they mean nothing.
+            if e.code == 1 {
+                out.show_rows();
+            }
+            return Err(e);
+        }
+    };
+    if let Some(left_out) = out.finish()? {
+        note(&format!("{left_out}. For everything: --format csv"));
+    }
+    Ok(code)
+}
+
+/// Returns the exit code.
+fn write_result(args: &Args, out: &mut Output) -> Result<u8, Failure> {
+    match args.validate {
+        Some(schema) => validate(args, schema, out),
         None => {
             // Column names are needed before the options that use them can be built.
             let mut input = Input::open(args)?;
@@ -269,20 +287,16 @@ fn run(args: &Args) -> Result<u8, Failure> {
                 .map_err(|e| fail(2, format!("bad --where: {e}")))?;
             let options = QueryOptions { predicates, negate: args.negate, ..std::mem::take(&mut input.options) };
             match (args.command, args.group_by) {
-                (Command::Stats, _) => stats(args, input, options, &mut out)?,
-                (Command::Freq, _) => freq(args, input, options, &mut out)?,
-                (Command::Top, _) => top(args, input, options, &mut out)?,
-                (Command::Rows, Some((group, agg))) => grouped(args, input, group, agg, options, &mut out)?,
-                (Command::Rows, None) if args.count_only => count(args, input, options, &mut out)?,
-                (Command::Rows, None) => rows(args, input, options, &mut out)?,
+                (Command::Stats, _) => stats(args, input, options, out)?,
+                (Command::Freq, _) => freq(args, input, options, out)?,
+                (Command::Top, _) => top(args, input, options, out)?,
+                (Command::Rows, Some((group, agg))) => grouped(args, input, group, agg, options, out)?,
+                (Command::Rows, None) if args.count_only => count(args, input, options, out)?,
+                (Command::Rows, None) => rows(args, input, options, out)?,
             }
-            0
+            Ok(0)
         }
-    };
-    if let Some(left_out) = out.finish()? {
-        note(&format!("{left_out}. For everything: --format csv"));
     }
-    Ok(code)
 }
 
 fn count(args: &Args, input: Input, options: QueryOptions, out: &mut Output) -> Result<(), Failure> {

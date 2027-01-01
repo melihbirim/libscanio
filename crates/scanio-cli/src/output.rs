@@ -230,10 +230,18 @@ impl Output {
         self.flush()
     }
 
+    /// After an error, which is what there is to say if this fails too.
+    pub fn show_rows(&mut self) {
+        if self.started {
+            let _ = self.pause();
+        }
+    }
+
     pub fn flush(&mut self) -> std::result::Result<(), Failure> {
-        write_out(&self.pending)?;
+        let written = write_out(&self.pending);
+        // Not written twice if only some of it was.
         self.pending.clear();
-        Ok(())
+        written
     }
 
     /// For rows that are not in a table and are written with [`write_out`].
