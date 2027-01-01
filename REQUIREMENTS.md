@@ -20,6 +20,7 @@ The Rust version has replaced Zig in this repository. The last Zig version is 0.
 - [x] Profile `group_by` and `scan_array` with a filter and few columns, where Polars is closest on CSV. Two thirds of the work was splitting lines into fields, which now looks at 64 bytes at once.
 - [x] Line breaks in quoted CSV fields, everywhere and on every core. A plain `count` was wrong for them.
 - [x] The command writes rows with every core, in the order of the file.
+- [x] Untidy CSV: text after a closing quote is kept and reported, blank lines before the header are skipped, and `>` and the like compare a number with numbers only.
 - [x] No core waits for the others between two blocks: `topk`, `aggregate`, `group_by`, `stats`, `freq` and validation.
 - [x] Every open question below has an answer. After 1.0 the answers cannot change without a 2.0.
 
@@ -56,6 +57,7 @@ Chosen while building it:
 - `stats` looks at every value, not at a sample. It finds JSON columns that only later records have, in the whole file. With `--where` it finds those of the matching records. More than 100,000 different keys are an error: then they are data and not names. In a terminal `stats` still shows every column of the file, and `freq` the first 20 values.
 - Several files give exactly what one file with all of their rows gives, on every core too. The first file with a record has the columns. A CSV file with other columns is an error before the first row. CSV and JSON do not mix. Empty files are left out, because a log of a quiet day is one. The last word of `freq` and `top` is the column. `--validate` takes one file: its row numbers would not say in which file a row is. A pipe does not go together with files. In the packages it is not offered yet.
 - `top` has the column it sorts by first in a terminal, where not every column may fit.
+- A column with a comma in its name is written as in CSV: `--columns '"a,1",b'`. Everywhere else the name is enough as it is.
 - One more dependency, `terminal_size`, only in the command: the width of the screen.
 
 Not planned: joins, splitting files, a query language.
