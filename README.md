@@ -287,6 +287,7 @@ python3 python/tests/test_scan.py
 (cd node && npm run build && npm test)               # Node addon
 python3 tests/differential_test.py                   # every client, same queries, cross-checked
 python3 tests/cli_test.py                            # the command, against a model in Python
+python3 tests/zsv_test.py                            # the command, on the CSV files of zsv's own tests
 ```
 
 ## Non-goals
