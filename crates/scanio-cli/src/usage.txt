@@ -14,7 +14,8 @@ usage: scanio <file>... [options]                rows
                       OP is one of = != > >= < <=
                       write values without quotes; there is no OR
   --not               invert --where: the rows it REJECTS
-  --columns <a,b,c>   only these columns, in this order
+  --columns <a,b,c>   only these columns, in this order. A name with a
+                      comma is in double quotes: 'id,"last, first"'
   --limit <n>         stop after n rows
   --count             print just the number of matching rows
   --at <list>         the rows are in this list inside the JSON object, such as
