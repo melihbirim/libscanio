@@ -98,7 +98,9 @@ def eval_one(field, op, value):
         if fv is not None:
             return {"=": fv == pv, "!=": fv != pv, ">": fv > pv,
                     ">=": fv >= pv, "<": fv < pv, "<=": fv <= pv}[op]
-    # Non-numeric on either side: byte-wise string comparison.
+        if op not in ("=", "!="):
+            return False  # text is neither less nor more than a number
+    # Byte-wise string comparison.
     fb, vb = field.encode(), value.encode()
     return {"=": fb == vb, "!=": fb != vb, ">": fb > vb,
             ">=": fb >= vb, "<": fb < vb, "<=": fb <= vb}[op]
