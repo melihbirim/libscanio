@@ -39,22 +39,24 @@ impl Operand {
         Operand { number: parse_numeric(&text), text }
     }
 
-    /// Numeric if both sides are numbers, otherwise byte order.
+    /// For `<` and the like: in the order of numbers if this is one, otherwise of
+    /// bytes. A field that is not a number is neither less nor more
+    /// than one.
     #[inline]
-    fn compare(&self, field: &[u8]) -> Ordering {
-        if let Some(n) = self.number {
-            if let Some(f) = parse_numeric(field) {
-                return f.partial_cmp(&n).unwrap_or(Ordering::Equal);
-            }
+    fn order(&self, field: &[u8]) -> Option<Ordering> {
+        match self.number {
+            Some(n) => parse_numeric(field)?.partial_cmp(&n),
+            None => Some(field.cmp(&self.text)),
         }
-        field.cmp(&self.text)
     }
 
-    /// `compare(field).is_eq()`, but most different texts already differ in
-    /// length.
+    /// As numbers if both are, otherwise as text.
     #[inline]
     fn equals(&self, field: &[u8]) -> bool {
-        if self.number.is_some() { self.compare(field).is_eq() } else { field == self.text }
+        match self.number.and_then(|n| Some((n, parse_numeric(field)?))) {
+            Some((a, b)) => a == b,
+            None => field == self.text,
+        }
     }
 }
 
@@ -87,10 +89,10 @@ impl Predicate {
             Op::Eq => operand.equals(field),
             Op::Neq => !operand.equals(field),
             Op::In => self.operands.iter().any(|o| o.equals(field)),
-            Op::Gt => operand.compare(field).is_gt(),
-            Op::Gte => operand.compare(field).is_ge(),
-            Op::Lt => operand.compare(field).is_lt(),
-            Op::Lte => operand.compare(field).is_le(),
+            Op::Gt => operand.order(field).is_some_and(Ordering::is_gt),
+            Op::Gte => operand.order(field).is_some_and(Ordering::is_ge),
+            Op::Lt => operand.order(field).is_some_and(Ordering::is_lt),
+            Op::Lte => operand.order(field).is_some_and(Ordering::is_le),
         }
     }
 }
