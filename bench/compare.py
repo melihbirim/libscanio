@@ -490,7 +490,7 @@ def main():
             print(f"| {QUERIES[query]} | answers differ: {json.dumps(answers)[:900]} |")
             continue
         answers = {e: "out of memory" if str(v).startswith("failed") and "memory" in v.lower() else v for e, v in answers.items()}
-        cells = [f"{statistics.median(s for s, _ in runs[e]):.3f} / {max(m for _, m in runs[e]):.0f}" if runs[e]
+        cells = [f"{statistics.median(s for s, _ in runs[e]):.3f} / {max(m for _, m in runs[e]):.0f}" if runs[e] and e in good
                  else str(answers[e]) for e in engines]
         if a.convert:
             cells.append(pays_off(costs, {e: statistics.median(s for s, _ in r) for e, r in runs.items() if r}))
