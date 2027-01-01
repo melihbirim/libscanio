@@ -57,6 +57,15 @@ fn each_rule_has_its_own_kind() {
 }
 
 #[test]
+fn text_after_a_closing_quote() {
+    let text = "a,b\n\"1\"x,\"2\"\n\"1\",\"p\"\"q\"r\n1,\"p\"\"q\"\n";
+    assert_eq!(
+        errors(text, r#"{"a":{"type":"integer"}}"#),
+        found(&[(1, TextAfterQuote, "1x"), (1, BadType, "1x"), (2, TextAfterQuote, "p\"qr")])
+    );
+}
+
+#[test]
 fn blank_values_are_missing_values() {
     // Not an error for each rule of a column that is allowed to be empty.
     let text = "id,note\n1,\n2,   \n3,hello\n";

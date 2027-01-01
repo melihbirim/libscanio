@@ -1,8 +1,8 @@
 //! Splitting one CSV record into fields, and writing a field back.
 //!
 //! RFC 4180 quoting without line breaks inside quotes. A field is quoted only
-//! if its first byte is a quote; bytes between a closing quote and the next
-//! delimiter are dropped.
+//! if its first byte is a quote. What stands between the closing quote and the
+//! next delimiter is part of the field as it is: `"a"b` is `ab`.
 
 use memchr::{memchr, memchr3};
 
@@ -161,7 +161,6 @@ impl Fields {
     /// `open` is the position after the opening quote. Returns the field and
     /// where the next one starts, if there is one.
     fn quoted(&mut self, line: &[u8], open: usize, delimiter: u8) -> Result<(Span, Option<usize>)> {
-        let after = |q: usize| memchr(delimiter, &line[q + 1..]).map(|d| q + 1 + d + 1);
         let mut from = open;
         let mut out_start = None;
         loop {
@@ -175,14 +174,23 @@ impl Fields {
                 from = q + 2;
                 continue;
             }
+            let end = memchr(delimiter, &line[q + 1..]).map(|n| q + 1 + n);
+            let text = &line[q + 1..end.unwrap_or(line.len())];
             let span = match out_start {
-                None => Span::line(open, q),
-                Some(start) => {
+                None if text.is_empty() => Span::line(open, q),
+                Some(start) if text.is_empty() => {
                     self.unescaped.extend_from_slice(&line[from..q]);
                     Span::alt(start, self.unescaped.len())
                 }
+                _ => {
+                    let start = out_start.unwrap_or(self.unescaped.len());
+                    reserve(&mut self.unescaped, q - from + text.len())?;
+                    self.unescaped.extend_from_slice(&line[from..q]);
+                    self.unescaped.extend_from_slice(text);
+                    Span::alt(start, self.unescaped.len()).with_text_after_quote()
+                }
             };
-            return Ok((span, after(q)));
+            return Ok((span, end.map(|end| end + 1)));
         }
     }
 }
@@ -571,7 +579,8 @@ mod tests {
             (r#""a""b",c"#, &["a\"b", "c"]),
             (r#""","#, &["", ""]),
             (r#""""""#, &["\""]),
-            (r#""a"xyz,c"#, &["a", "c"]),
+            (r#""a"xyz,c"#, &["axyz", "c"]),
+            (r#""a""b"c"d","e" ,"" """#, &["a\"bc\"d\"", "e ", " \"\""]),
             (r#"a"b,c"#, &["a\"b", "c"]),
             (r#""a""","b""""c","d""#, &["a\"", "b\"\"c", "d"]),
             ("a_much_longer_field_than_eight_bytes_and_than_thirty_two,b", &["a_much_longer_field_than_eight_bytes_and_than_thirty_two", "b"]),
@@ -609,10 +618,8 @@ mod tests {
                         c => field.push(c),
                     }
                 }
-                while rest.next_if(|c| *c != ',').is_some() {}
-            } else {
-                field.extend(std::iter::from_fn(|| rest.next_if(|c| *c != ',')));
             }
+            field.extend(std::iter::from_fn(|| rest.next_if(|c| *c != ',')));
             fields.push(field);
             if rest.next().is_none() {
                 return Ok(fields);
