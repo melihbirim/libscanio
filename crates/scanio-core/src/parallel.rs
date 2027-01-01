@@ -301,6 +301,28 @@ impl SharedFile {
         Ok(found.unwrap_or(self.size).min(self.size))
     }
 
+    /// Where the first line from `pos` on is that is not blank.
+    fn after_blank_lines(&self, pos: u64) -> Result<u64> {
+        let file = self.file()?;
+        let mut buf = zeroed(64 * 1024)?;
+        let (mut line, mut at) = (pos, pos);
+        while at < self.size {
+            let n = Self::read_at(&file, &mut buf, at)?;
+            if n == 0 {
+                break;
+            }
+            for &byte in &buf[..n] {
+                match byte {
+                    b'\n' => line = at + 1,
+                    b'\r' if at == line => {}
+                    _ => return Ok(line),
+                }
+                at += 1;
+            }
+        }
+        Ok(line)
+    }
+
     /// Where the CSV record ends that is in the state `quoting` at `pos`.
     fn end_of_record(&self, mut quoting: Quoting, pos: u64) -> Result<u64> {
         let file = self.file()?;
@@ -654,7 +676,7 @@ impl Part {
     /// start.
     fn new(mut file: SharedFile, records: Option<(Shape, u64)>, order: Option<Vec<usize>>, delimiter: u8) -> Result<Part> {
         let start = match records {
-            None => file.end_of_record(Quoting::new(delimiter), file.start)?,
+            None => file.end_of_record(Quoting::new(delimiter), file.after_blank_lines(file.start)?)?,
             Some((Shape::Lines, _)) => file.start,
             Some((shape, start)) => {
                 (file.shape, file.records) = (shape, start);

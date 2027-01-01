@@ -59,7 +59,7 @@ fn split(
     }
 }
 
-/// Reads one row at a time. The first one is the header.
+/// Reads one row at a time. The first one that is not a blank line is the header.
 pub struct Scanner {
     reader: ChunkReader,
     options: ScannerOptions,
@@ -84,7 +84,7 @@ impl Scanner {
     }
 
     pub(crate) fn start(mut reader: ChunkReader, options: ScannerOptions) -> Result<Scanner> {
-        let line = reader.next_line(&options.limits)?.ok_or(Error::EmptyFile)?;
+        let line = reader.first_csv_line(&options.limits)?.ok_or(Error::EmptyFile)?;
         if has_lone_cr(reader.get(line)) {
             return Err(Error::UnsupportedLineEnding);
         }
@@ -103,7 +103,7 @@ impl Scanner {
     fn next_file(&mut self) -> Result<bool> {
         let Some(next) = self.rest.pop_front() else { return Ok(false) };
         self.reader = ChunkReader::open(&next.path, self.options.chunk_size)?;
-        if let Some(line) = self.reader.next_line(&self.options.limits)? {
+        if let Some(line) = self.reader.first_csv_line(&self.options.limits)? {
             split(&mut self.reader, &mut self.fields, line, &self.options, None)?;
         }
         self.order = next.order;
