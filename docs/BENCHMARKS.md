@@ -4,14 +4,9 @@ libscanio against DuckDB, Polars, PyArrow and pandas: same file, same query,
 same machine. Every engine gave the same answer to every query below; a query
 whose answers differ gets no numbers.
 
-**Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.80 GHz), 15 GB RAM.
+**Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.10 GHz), 15 GB RAM.
 **Versions:** Python 3.13.18, duckdb 2.0.1, polars 2.2.0, pyarrow 27.0.0, pandas 3.1.2, libscanio on the way to 1.0 (Rust).
 **Data:** [NYC taxi trips](https://blobs.duckdb.org/data/nyc-taxi-dataset/), 51 columns, CSV.
-
-The count of all rows on CSV was measured again on a 2.10 GHz Xeon, for all engines,
-after `libscanio` began to look at quotes there: a line break inside quotes does not
-end a row. That takes a little longer than counting line breaks.
-The tables with Parquet copies below still have the count from before.
 
 ## Same CSV, 1M rows, 425 MB
 
@@ -19,17 +14,17 @@ The tables with Parquet copies below still have the count from before.
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
 | average place | 1.0 | 3.0 | 2.0 | 4.6 | 4.4 |
-| peak memory | 25–60 MB | 252–349 MB | 459–643 MB | 182–245 MB | 120–1,673 MB |
+| peak memory | 25–59 MB | 270–319 MB | 454–652 MB | 182–248 MB | 120–1,675 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.031 s** | 0.316 s | 0.043 s | 0.869 s | 0.752 s | 1st |
-| count where rate_code_id = 6 | **0.048 s** | 0.283 s | 0.179 s | 0.907 s | 0.546 s | 1st |
-| count where trip_distance > 5 | **0.055 s** | 0.305 s | 0.186 s | 0.937 s | 0.500 s | 1st |
-| all columns where rate_code_id = 6 | **0.036 s** | 0.565 s | 0.405 s | 1.6 s | 8.0 s | 1st |
-| 2 columns where trip_distance > 5 | **0.073 s** | 0.341 s | 0.230 s | 1.0 s | 1.1 s | 1st |
-| sum(total_amount) by passenger_count | **0.064 s** | 0.311 s | 0.171 s | 0.955 s | 0.589 s | 1st |
-| top 10 rows by total_amount | **0.056 s** | 0.493 s | 0.371 s | 2.3 s | 8.5 s | 1st |
+| count of all rows | **0.022 s** | 0.284 s | 0.037 s | 0.859 s | 0.694 s | 1st |
+| count where rate_code_id = 6 | **0.032 s** | 0.279 s | 0.153 s | 0.915 s | 0.522 s | 1st |
+| count where trip_distance > 5 | **0.046 s** | 0.292 s | 0.171 s | 0.931 s | 0.518 s | 1st |
+| all columns where rate_code_id = 6 | **0.033 s** | 0.564 s | 0.386 s | 1.6 s | 7.9 s | 1st |
+| 2 columns where trip_distance > 5 | **0.072 s** | 0.301 s | 0.216 s | 1.0 s | 1.1 s | 1st |
+| sum(total_amount) by passenger_count | **0.057 s** | 0.299 s | 0.167 s | 0.965 s | 0.634 s | 1st |
+| top 10 rows by total_amount | **0.050 s** | 0.497 s | 0.378 s | 2.3 s | 8.4 s | 1st |
 
 ![1M rows: time per query and memory](compare-1m.svg)
 
@@ -39,17 +34,17 @@ The tables with Parquet copies below still have the count from before.
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 5 |
 | average place | 1.0 | 3.0 | 2.0 | 4.7 | 4.0 |
-| peak memory | 25–572 MB | 362–819 MB | 498–8,201 MB | 181–781 MB | 354–2,077 MB |
+| peak memory | 25–573 MB | 362–832 MB | 502–8,202 MB | 182–779 MB | 354–2,076 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.542 s** | 5.8 s | 0.623 s | 17.6 s | 16.5 s | 1st |
-| count where rate_code_id = 6 | **0.726 s** | 5.0 s | 2.5 s | 18.0 s | 10.6 s | 1st |
-| count where trip_distance > 5 | **0.817 s** | 5.1 s | 2.8 s | 18.3 s | 9.6 s | 1st |
-| all columns where rate_code_id = 6 | **0.567 s** | 9.1 s | 8.7 s | 32.7 s | out of memory | 1st |
-| 2 columns where trip_distance > 5 | **1.9 s** | 5.7 s | 4.1 s | 20.5 s | 20.3 s | 1st |
-| sum(total_amount) by passenger_count | **1.3 s** | 5.4 s | 2.7 s | 19.0 s | 11.5 s | 1st |
-| top 10 rows by total_amount | **1.2 s** | 10.4 s | 10.2 s | 42.9 s | out of memory | 1st |
+| count of all rows | **0.384 s** | 5.3 s | 0.504 s | 16.8 s | 13.4 s | 1st |
+| count where rate_code_id = 6 | **0.698 s** | 5.2 s | 2.5 s | 17.6 s | 10.0 s | 1st |
+| count where trip_distance > 5 | **0.830 s** | 5.1 s | 2.6 s | 18.3 s | 9.5 s | 1st |
+| all columns where rate_code_id = 6 | **0.612 s** | 9.8 s | 7.2 s | 32.4 s | out of memory | 1st |
+| 2 columns where trip_distance > 5 | **1.3 s** | 5.6 s | 3.7 s | 19.9 s | 19.0 s | 1st |
+| sum(total_amount) by passenger_count | **0.972 s** | 5.3 s | 2.6 s | 18.2 s | 11.8 s | 1st |
+| top 10 rows by total_amount | **0.894 s** | 9.9 s | 6.8 s | 41.0 s | out of memory | 1st |
 
 ![20M rows: time per query and memory](compare-20m.svg)
 
@@ -61,29 +56,28 @@ it returns, which is what the two-column query shows.
 
 ## Same NDJSON, 1M rows, 1.4 GB
 
-The same rows with every value as text, one object per line. Measured on a 2.10 GHz
-Xeon with 4 cores, after `libscanio` began to check every record to its end.
+The same rows with every value as text, one object per line.
 
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
 | average place | 1.0 | 2.0 | 3.6 | 3.4 | 5.0 |
-| peak memory | 25–59 MB | 193–274 MB | 1,383–1,472 MB | 222–315 MB | 11,903–11,907 MB |
+| peak memory | 25–60 MB | 177–226 MB | 1,383–1,471 MB | 223–317 MB | 11,906–11,907 MB |
 
 | query | libscanio | DuckDB | Polars | PyArrow | pandas | libscanio's place |
 |---|---|---|---|---|---|---|
-| count of all rows | **0.073 s** | 0.323 s | 0.461 s | 0.872 s | 28.2 s | 1st |
-| count where rate_code_id = 6 | **0.358 s** | 0.423 s | 1.1 s | 0.839 s | 27.6 s | 1st |
-| count where trip_distance > 5 | **0.393 s** | 0.446 s | 1.1 s | 0.867 s | 31.5 s | 1st |
-| all columns where rate_code_id = 6 | **0.334 s** | 0.946 s | 1.7 s | 2.0 s | 31.8 s | 1st |
-| 2 columns where trip_distance > 5 | **0.385 s** | 0.519 s | 1.3 s | 0.968 s | 32.0 s | 1st |
-| sum(total_amount) by passenger_count | **0.408 s** | 0.539 s | 1.2 s | 0.961 s | 28.4 s | 1st |
-| top 10 rows by total_amount | **0.411 s** | 0.989 s | 1.7 s | 2.5 s | 25.1 s | 1st |
+| count of all rows | **0.051 s** | 0.282 s | 0.428 s | 0.650 s | 23.8 s | 1st |
+| count where rate_code_id = 6 | **0.269 s** | 0.365 s | 0.881 s | 0.723 s | 23.6 s | 1st |
+| count where trip_distance > 5 | **0.244 s** | 0.387 s | 0.918 s | 0.703 s | 24.0 s | 1st |
+| all columns where rate_code_id = 6 | **0.234 s** | 0.772 s | 1.2 s | 1.6 s | 23.5 s | 1st |
+| 2 columns where trip_distance > 5 | **0.270 s** | 0.422 s | 0.964 s | 0.784 s | 24.1 s | 1st |
+| sum(total_amount) by passenger_count | **0.246 s** | 0.384 s | 0.916 s | 0.755 s | 24.7 s | 1st |
+| top 10 rows by total_amount | **0.242 s** | 0.723 s | 1.1 s | 1.9 s | 24.6 s | 1st |
 
 ![1M rows as NDJSON: time per query and memory](compare-ndjson-1m.svg)
 
 pandas is left out of this chart: next to its bars all others look the same. It
-was measured on its own right after the others, once, not in turns with them.
+was measured on its own afterwards, not in turns with them.
 
 ## In the terminal: jq, qsv, zsv and DuckDB
 
@@ -93,30 +87,30 @@ the number of columns was compared.
 
 **Machine:** cloud VM, Linux, 4 cores (Intel Xeon 2.10 GHz), 15 GB RAM.
 **Versions:** jq 1.7, qsv 16.1.0 (`qsvlite`), zsv 1.4.4, DuckDB 2.0.1, `scanio` on the way to 1.0.
-**Data:** the 1M taxi rows from above. Best of 5 runs, of 3 for
-DuckDB writing rows, of 2 for jq and how often each value occurs, one for `zsv desc`. The time is that of
+**Data:** the 1M taxi rows from above. Best of 5 runs, of 2 for
+jq and how often each value occurs in NDJSON, one for `zsv desc`. The time is that of
 the whole command, with its start, and the file is in the disk cache.
 
 CSV, 425 MB:
 
-| question | scanio | zsv | qsv | qsv with index | DuckDB |
-|---|---|---|---|---|---|
-| count rows | 0.025 s | 0.029 s | 0.503 s | **0.008 s** | 0.451 s |
-| first 10 rows | **0.002 s** | 0.003 s | 0.643 s | 0.009 s | 0.204 s |
-| 2 columns of every row | **0.053 s** | 0.096 s | 0.594 s | 0.574 s | 0.496 s |
-| all columns of every row | **0.049 s** | 0.424 s | 1.2 s | – | 1.8 s |
-| count where total_amount > 50 | **0.051 s** | 0.306 s | – | – | 0.428 s |
-| 2 columns where cab_type = green | **0.071 s** | 0.364 s | 0.670 s | 0.739 s | 0.463 s |
-| how often each pickup_ntaname occurs | **0.070 s** | 0.705 s | 1.2 s | 0.309 s | 0.464 s |
-| average total_amount by cab_type | **0.059 s** | 0.556 s | – | – | 0.441 s |
-| statistics of all 51 columns | **0.455 s** | 79 s | 3.3 s | 0.916 s | 2.1 s |
+| question | scanio | zsv, fast parser | zsv, default parser | qsv | qsv with index | DuckDB |
+|---|---|---|---|---|---|---|
+| count rows | 0.027 s | 0.029 s | 0.086 s | 0.631 s | **0.009 s** | 0.440 s |
+| first 10 rows | **0.002 s** | – | 0.003 s | 0.656 s | 0.010 s | 0.234 s |
+| 2 columns of every row | **0.049 s** | 0.096 s | 0.094 s | 0.658 s | 0.646 s | 0.475 s |
+| all columns of every row | **0.041 s** | 0.397 s | 0.407 s | 1.3 s | – | 1.5 s |
+| count where total_amount > 50 | **0.050 s** | 0.387 s | 0.385 s | – | – | 0.447 s |
+| 2 columns where cab_type = green | **0.059 s** | 0.369 s | 0.367 s | 0.675 s | 0.688 s | 0.444 s |
+| how often each pickup_ntaname occurs | **0.073 s** | 0.671 s | 0.684 s | 1.4 s | 0.201 s | 0.447 s |
+| average total_amount by cab_type | **0.063 s** | 0.568 s | 0.571 s | – | – | 0.460 s |
+| statistics of all 51 columns | **0.455 s** | – | 79 s | 3.3 s | 0.916 s | 2.1 s |
 
 A CSV file full of quotes, 66 MB, 700,000 rows, 10 of the 12 columns like `"a,b 1"`:
 
-| question | scanio | zsv | qsv | DuckDB |
-|---|---|---|---|---|
-| count rows | 0.010 s | **0.009 s** | 0.112 s | 0.165 s |
-| 2 columns of every row | 0.021 s | 0.021 s | 0.137 s | 0.182 s |
+| question | scanio | zsv, fast parser | zsv, default parser | qsv | DuckDB |
+|---|---|---|---|---|---|
+| count rows | 0.010 s | **0.007 s** | 0.034 s | 0.117 s | 0.146 s |
+| 2 columns of every row | 0.020 s | 0.020 s | 0.043 s | 0.136 s | 0.279 s |
 
 NDJSON, 1.4 GB:
 
@@ -134,11 +128,15 @@ Peak memory was below 35 MB for `scanio` and jq, and 80–353 MB for DuckDB. qsv
 and zsv were below 35 MB too, except for the text search with an index (1 GB with qsv).
 
 - A dash means that the tool has no short command for it, or that it was not measured.
-- zsv ran with every core and its faster parser (`--parallel --parser fast`), and was
-  compiled for this machine. `zsv sql` and `zsv desc` use one core.
-- That parser is made for files whose quotes follow the standard. With 4 cores it
-  counted 999,997 instead of 1,000,000 records in a file of ours with line breaks in
-  quotes. Its default parser, which is slower, counted them right.
+- zsv has two parsers, and was compiled for this machine. It counted and selected
+  with every core (`--parallel`). `zsv sql` and `zsv desc` use one core.
+- **zsv's fast parser (`--parser fast`) can lose rows without an error.** It is made for
+  files whose quotes follow the standard. `quoted_nonstandard.csv`, a file from
+  zsv's own tests, has 100 records and quotes in the middle of values: it returned only
+  the header. zsv tests that file with its default parser only, which returned all 100,
+  as `scanio` does.
+  With 4 cores the fast parser also counted 999,997 instead of 1,000,000 records in a file
+  of ours with line breaks in quotes; the default parser counted them right.
 - DuckDB writes many rows faster with `copy` than in its shell, where all columns took
   6.2 s.
 - `scanio` copies columns that follow each other as they are in the file, so all of
@@ -156,12 +154,15 @@ and zsv were below 35 MB too, except for the text search with an index (1 GB wit
 - **jq** changes the shape of any JSON. `scanio` only reads records.
 - **qsv** has far more commands for CSV, such as joins, sorting and splitting, and its
   index makes repeated work on one file fast.
-- **zsv** is as fast as `scanio` for files with many quotes. It also compares files and reads CSV as spreadsheets do.
+- **zsv** with its fast parser is as fast as `scanio` for files with many quotes, if those
+  follow the standard. It also compares files and reads CSV as spreadsheets do.
 - **DuckDB** has all of SQL, joins and Parquet.
 - **scanio** answers a quick question about a large CSV or JSON file, or a pipe,
   without SQL, an index or much memory.
 
 The commands, with `$F` as the file:
+
+These are for zsv's fast parser. Without `--parser fast`, zsv uses its default one.
 
 ```bash
 scanio $F --count
@@ -224,9 +225,9 @@ three engines, so that is what is shown.
 
 | | 1M rows: time / peak memory | file | 20M rows: time / peak memory | file |
 |---|---|---|---|---|
-| DuckDB | 2.6 s / 1,826 MB | 112 MB | 45.3 s / 2,891 MB | 2,227 MB |
-| Polars | 1.1 s / 751 MB | 113 MB | 24.1 s / 894 MB | 2,217 MB |
-| PyArrow | 4.0 s / 177 MB | 130 MB | 86.6 s / 546 MB | 2,570 MB |
+| DuckDB | 2.6 s / 1,842 MB | 112 MB | 41.5 s / 2,663 MB | 2,226 MB |
+| Polars | 1.0 s / 771 MB | 113 MB | 18.2 s / 874 MB | 2,217 MB |
+| PyArrow | 3.9 s / 177 MB | 130 MB | 77.5 s / 547 MB | 2,570 MB |
 
 **For one question, reading the CSV is faster than any conversion. For the same
 question again and again, Parquet mostly is.** The last column says after how many runs
@@ -237,30 +238,33 @@ high number, or "never", means that both take about as long.
 
 | query | libscanio, CSV | DuckDB, Parquet | Polars, Parquet | PyArrow, Parquet | converting pays off after |
 |---|---|---|---|---|---|
-| count of all rows | 0.023 s | 0.005 s | 0.005 s | 0.045 s | 61 (Polars) |
-| count where rate_code_id = 6 | 0.033 s | 0.007 s | 0.007 s | 0.063 s | 42 (Polars) |
-| count where trip_distance > 5 | 0.044 s | 0.009 s | 0.010 s | 0.096 s | 32 (Polars) |
-| all columns where rate_code_id = 6 | 0.046 s | 0.092 s | 0.050 s | 0.099 s | never |
-| 2 columns where trip_distance > 5 | 0.072 s | 0.057 s | 0.066 s | 0.157 s | 171 (DuckDB) |
-| sum(total_amount) by passenger_count | 0.069 s | 0.010 s | 0.015 s | 0.103 s | 21 (Polars) |
-| top 10 rows by total_amount | 0.091 s | 0.103 s | 0.119 s | 0.776 s | never |
+| count of all rows | 0.021 s | 0.005 s | 0.005 s | 0.043 s | 63 (Polars) |
+| count where rate_code_id = 6 | 0.032 s | 0.007 s | 0.007 s | 0.058 s | 42 (Polars) |
+| count where trip_distance > 5 | 0.043 s | 0.008 s | 0.011 s | 0.099 s | 32 (Polars) |
+| all columns where rate_code_id = 6 | 0.031 s | 0.082 s | 0.046 s | 0.085 s | never |
+| 2 columns where trip_distance > 5 | 0.071 s | 0.052 s | 0.055 s | 0.144 s | 66 (Polars) |
+| sum(total_amount) by passenger_count | 0.054 s | 0.010 s | 0.015 s | 0.101 s | 27 (Polars) |
+| top 10 rows by total_amount | 0.049 s | 0.082 s | 0.110 s | 0.733 s | never |
 
 ### 20M rows
 
 | query | libscanio, CSV | libscanio in turns with the others | DuckDB, Parquet | Polars, Parquet | PyArrow, Parquet | converting pays off after |
 |---|---|---|---|---|---|---|
-| count of all rows | 0.425 s | 0.424 s | 0.026 s | 0.013 s | 0.991 s | 59 (Polars) |
-| count where rate_code_id = 6 | 0.743 s | 0.760 s | 0.040 s | 0.023 s | 1.1 s | 34 (Polars) |
-| count where trip_distance > 5 | 1.2 s | 1.1 s | 0.048 s | 0.076 s | 1.8 s | 23 (Polars) |
-| all columns where rate_code_id = 6 | 0.894 s | 0.763 s | 1.1 s | 0.794 s | 1.7 s | 242 (Polars) |
-| 2 columns where trip_distance > 5 | 1.7 s | 1.7 s | 0.764 s | 0.970 s | 2.9 s | 35 (Polars) |
-| sum(total_amount) by passenger_count | 1.5 s | 1.5 s | 0.084 s | 0.108 s | 1.9 s | 17 (Polars) |
-| top 10 rows by total_amount | 1.3 s | 4.3 s | 0.141 s | 1.9 s | 13.8 s | 38 (DuckDB) |
+| count of all rows | 0.387 s | 0.409 s | 0.019 s | 0.011 s | 0.848 s | 49 (Polars) |
+| count where rate_code_id = 6 | 0.553 s | 0.819 s | 0.031 s | 0.019 s | 1.1 s | 35 (Polars) |
+| count where trip_distance > 5 | 0.806 s | 0.828 s | 0.045 s | 0.075 s | 1.8 s | 25 (Polars) |
+| all columns where rate_code_id = 6 | 0.557 s | 0.840 s | 1.1 s | 0.680 s | 1.5 s | never |
+| 2 columns where trip_distance > 5 | 1.2 s | 1.3 s | 0.805 s | 0.953 s | 2.8 s | 62 (Polars) |
+| sum(total_amount) by passenger_count | 0.991 s | 1.0 s | 0.068 s | 0.109 s | 1.9 s | 21 (Polars) |
+| top 10 rows by total_amount | 0.884 s | 0.932 s | 0.101 s | 1.7 s | 12.9 s | 53 (DuckDB) |
 
 libscanio has two columns because the CSV and the three Parquet files together
 are larger than this machine's memory. Run in turns with the others, it may have
 to read the CSV from disk again. The first column is libscanio alone, median of
 5, as for someone who keeps asking the same file; the last column uses it.
+
+PyArrow's top 10 was measured on its own, median of 10. All 10 answers were right,
+but in 4 of the runs the process crashed when it ended.
 
 ![20M rows, one question, conversion included](compare-parquet-20m.svg)
 

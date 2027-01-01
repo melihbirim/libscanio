@@ -35,12 +35,12 @@ Against other engines, on real NYC taxi data (1M rows, 425 MB, 51 columns; a
 | | libscanio | DuckDB | Polars | PyArrow | pandas |
 |---|---|---|---|---|---|
 | 1st places | 7 of 7 | 0 of 7 | 0 of 7 | 0 of 7 | 0 of 7 |
-| peak memory | 25–60 MB | 252–349 MB | 459–643 MB | 182–245 MB | 120–1,673 MB |
+| peak memory | 25–59 MB | 270–319 MB | 454–652 MB | 182–248 MB | 120–1,675 MB |
 
 ![Time per query and memory for libscanio, DuckDB, Polars, PyArrow and pandas](https://raw.githubusercontent.com/melihbirim/libscanio/main/docs/compare-1m.svg)
 
 libscanio is also first on all seven with 20M rows (8.5 GB) and with NDJSON. On
-CSV the count of all rows is the closest: 0.54 s for 20M rows, Polars 0.62 s.
+CSV the count of all rows is the closest: 0.38 s for 20M rows, Polars 0.50 s.
 DuckDB and Polars are much faster on most queries once the file is converted to Parquet, which
 libscanio does not read: convert if you query the same file many times.
 The queries, the method and every number: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -114,15 +114,16 @@ Next to other commands, on 1M taxi rows (4-core Linux VM, Intel Xeon 2.10 GHz):
 
 | | scanio | jq | qsv | zsv | DuckDB |
 |---|---|---|---|---|---|
-| count with a filter, 425 MB CSV | **0.051 s** | – | – | 0.306 s | 0.428 s |
-| 2 columns of every row, same CSV | **0.053 s** | – | 0.594 s | 0.096 s | 0.496 s |
-| how often each value occurs, same CSV | **0.070 s** | – | 1.2 s, 0.31 s with an index | 0.705 s | 0.464 s |
+| count with a filter, 425 MB CSV | **0.050 s** | – | – | 0.385 s | 0.447 s |
+| 2 columns of every row, same CSV | **0.049 s** | – | 0.658 s | 0.094 s | 0.475 s |
+| how often each value occurs, same CSV | **0.073 s** | – | 1.4 s, 0.20 s with an index | 0.671 s | 0.447 s |
 | statistics of every column, same CSV | **0.455 s** | – | 3.3 s, 0.92 s with an index | 79 s | 2.1 s |
 | count with a filter, 1.4 GB NDJSON | **0.246 s** | 17.2 s | – | – | 0.616 s |
 | how often each value occurs, same NDJSON | **0.296 s** | 20.9 s | – | – | 0.636 s |
 
-qsv counts rows faster once it has an index, and zsv is as fast for files with many
-quotes. Take jq to change the shape of
+For zsv this is the faster of its two parsers. qsv counts rows faster once it has an
+index. zsv's fast parser is as fast as `scanio` for files with many quotes, but can lose
+rows without an error if the quotes do not follow the standard. Take jq to change the shape of
 JSON, qsv for its many CSV commands, DuckDB for SQL, joins and Parquet, and
 `scanio` for a quick question about a large file or a pipe.
 [Every number and command](docs/BENCHMARKS.md#in-the-terminal-jq-qsv-zsv-and-duckdb).
