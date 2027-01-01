@@ -125,7 +125,7 @@ Correctness first, then speed.
 - `[]` is a table without rows. Zig failed with `EmptyFile`.
 - In a `where`, `==`, `<>`, quoted values and `OR` are errors. Taken literally, as in Zig, they matched nothing or too much. `a IN(1,2)` and `a =` work in every client.
 - In Python, `scan_array` keeps CSV rows that are longer or shorter than the header as they are, like `scan`, Node.js and the CLI. Without a limit it cut and filled them.
-- A pipe is a `NotAFile` error, and a CSV file with old Mac line ends is an `UnsupportedLineEnding` error. Zig said `EmptyFile` and found no rows.
+- A pipe is a `NotAFile` error, and a CSV file with a `\r` outside quotes that no `\n` follows, as on old Macs, is an `UnsupportedLineEnding` error, as in DuckDB. Zig said `EmptyFile` and found no rows.
 - Running out of memory is an `OutOfMemory` error, as in Zig, wherever the size depends on the data. A small allocation that fails still ends the process, and so does Linux itself when it has promised more memory than there is.
 
 ## Open questions

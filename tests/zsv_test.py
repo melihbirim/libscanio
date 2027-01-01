@@ -18,12 +18,11 @@ ENCODING = ("utf-8", "surrogateescape")
 
 # Where scanio is different on purpose.
 UNTERMINATED = {"quoted3.csv"}  # zsv reads the rest of the file as one value
-DIFFERENT = {
-    # Rows with nothing but commas before the header: zsv skips them, here the first is the header.
-    "blank-leading-rows.csv": None,
-    # A CR alone is part of the value, where zsv ends a row.
-    "crlf-2.csv": [["a", "b", "c", "d"], ["1", "2", "", ""], ["2", "3", "4", ""], ["2", "2\r2", "3", "4"]],
-}
+# A CR alone ends a row in zsv, and is an error here. DuckDB does not read these files either.
+LONE_CR = {"crlf-2.csv", "mixed-line-endings.csv"}
+ERRORS = {name: "UnterminatedQuote" for name in UNTERMINATED} | {name: "UnsupportedLineEnding" for name in LONE_CR}
+# Rows with nothing but commas before the header: zsv skips them, here the first is the header.
+DIFFERENT = {"blank-leading-rows.csv"}
 checks = failures = 0
 
 
@@ -50,12 +49,13 @@ def main():
     for path in sorted(DATA.iterdir()):
         name, text = path.name, path.read_bytes()
         both = {"file": lambda *a: run(path, *a), "pipe": lambda *a: run("-", "--from", "csv", *a, stdin=text)}
-        if name in UNTERMINATED:
+        if name in ERRORS:
             for source, scanio in both.items():
-                code, _, err = scanio("--count")
-                check(f"{name} {source}", (code, err), (1, "scanio: scan failed: UnterminatedQuote\n"))
+                for args in [["--count"], [], ["--no-header"]]:
+                    code, _, err = scanio(*args)
+                    check(f"{name} {source} {args}", (code, err), (1, f"scanio: scan failed: {ERRORS[name]}\n"))
             continue
-        want = DIFFERENT.get(name) or rows((EXPECTED / name).read_bytes())
+        want = rows((EXPECTED / name).read_bytes())
         for source, scanio in both.items():
             code, out, err = scanio()
             got = rows(out)

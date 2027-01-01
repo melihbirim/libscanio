@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use memchr::memchr;
+use memchr::{memchr, memchr2};
 
 use crate::aggregate::{Aggregate, Groups};
 use crate::csv::{write_record, Copier, Fields};
@@ -152,10 +152,10 @@ impl SharedFile {
         }
     }
 
-    /// Calls `f` with each CSV record of `range`, without its line ending. `f` says
-    /// that it is an [`Error::UnterminatedQuote`] if the record goes on after this
-    /// line, and then gets all of it.
-    fn for_each_record(&self, range: Range, delimiter: u8, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    /// Calls `f` with each CSV record of `range`, without its line ending, and whether
+    /// there may be a CR in it. `f` says that it is an [`Error::UnterminatedQuote`] if
+    /// the record goes on after this line, and then gets all of it.
+    fn for_each_record(&self, range: Range, delimiter: u8, mut f: impl FnMut(&[u8], bool) -> Result<()>) -> Result<()> {
         // The start of a record that began in an earlier chunk.
         let mut partial: Vec<u8> = Vec::new();
         // Set once `partial` has a line break.
@@ -170,18 +170,18 @@ impl SharedFile {
                     }
                     append(&mut partial, part)?;
                     let Some(end) = end else { return Ok(()) };
-                    f(&partial[..without_cr(&partial)])?;
+                    f(&partial[..without_cr(&partial)], true)?;
                     partial.clear();
                     open = None;
                     chunk = &chunk[end + 1..];
                 }
-                let Some(n) = memchr(b'\n', chunk) else { return append(&mut partial, chunk) };
+                let Some((n, may_have_cr)) = find_line_end(chunk) else { return append(&mut partial, chunk) };
                 let part = &chunk[..n];
                 let done = if partial.is_empty() {
-                    f(&part[..without_cr(part)])
+                    f(&part[..without_cr(part)], may_have_cr)
                 } else {
                     append(&mut partial, part)?;
-                    f(&partial[..without_cr(&partial)])
+                    f(&partial[..without_cr(&partial)], true)
                 };
                 match done {
                     Ok(()) => partial.clear(),
@@ -200,7 +200,7 @@ impl SharedFile {
         match open {
             Some(quoting) if quoting.is_open() => Err(Error::UnterminatedQuote),
             None if partial.is_empty() => Ok(()),
-            _ => f(&partial[..without_cr(&partial)]),
+            _ => f(&partial[..without_cr(&partial)], true),
         }
     }
 
@@ -428,6 +428,20 @@ impl SharedFile {
         }
         ChunkReader::check_after_list(&self.path, self.list_end.load(Ordering::Relaxed), at)
     }
+}
+
+/// Where the first line of `data` ends, and whether there may be a CR in it that is not
+/// part of its end.
+#[inline]
+fn find_line_end(data: &[u8]) -> Option<(usize, bool)> {
+    let at = memchr2(b'\n', b'\r', data)?;
+    if data[at] == b'\n' {
+        return Some((at, false));
+    }
+    if data.get(at + 1) == Some(&b'\n') {
+        return Some((at + 1, false));
+    }
+    memchr(b'\n', &data[at..]).map(|n| (at + n, true))
 }
 
 /// `requested` of zero means one per CPU. Small inputs get fewer, because
@@ -828,8 +842,8 @@ impl<'a> Table<'a> {
                 Need::Checked(column) | Need::AllAfter(column) => Some(column),
             };
             let mut fields = Fields::default();
-            file.for_each_record(piece.range, delimiter, |line| {
-                fields.split(line, delimiter, &InputLimits::UNLIMITED, stop)?;
+            file.for_each_record(piece.range, delimiter, |line, may_have_cr| {
+                fields.split_line(line, may_have_cr, delimiter, &InputLimits::UNLIMITED, stop)?;
                 if let Some(order) = order {
                     fields.reorder(order)?;
                 }
@@ -1020,7 +1034,7 @@ impl<'a> Table<'a> {
         if self.options.predicates.is_empty() && !self.options.negate {
             let Part { file, .. } = &self.parts[piece.part];
             let mut copier = copier;
-            return file.for_each_record(piece.range, self.options.delimiter(), |line| copier.copy(line, out));
+            return file.for_each_record(piece.range, self.options.delimiter(), |line, _| copier.copy(line, out));
         }
         self.read(piece, Need::UpTo(Some(self.last_column([]))), (out, copier), |_, _| true, |(out, copier), row| copier.copy(row.parts().0, out))?;
         Ok(())
@@ -1553,11 +1567,18 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        for round in 0..150 {
+        for round in 0..300 {
             let newline = ["\n", "\r\n"][round % 2];
             let mut text = format!("key,\"the{newline}value\",text{newline}");
+            // A row that ends with a CR alone, in some files.
+            let broken = if round % 4 == 3 { next(100) } else { u64::MAX };
+            let mut is_broken = false;
             for i in 0..next(200) {
-                let words = ["plain", "a \"\"b\"\" c", ",", "\n", "\r\n", "\n1,2,3\n", "\n\n", "\"\",\"\"", "long text with nothing in it"];
+                if i == broken {
+                    is_broken = true;
+                    text += &format!("k1,\"5\n\r\",x\rk2,6,y{newline}");
+                }
+                let words = ["plain", "a \"\"b\"\" c", ",", "\n", "\r\n", "\n1,2,3\n", "\n\n", "\r", "\n1,2\r3,4\r", "\"\",\"\"", "long text with nothing in it"];
                 let quoted: String = (0..next(6)).map(|_| words[next(words.len() as u64) as usize]).collect();
                 text += &match next(4) {
                     0 => format!("k{},{}.1,bare \" quote{newline}", i % 7, next(100)),
@@ -1573,15 +1594,19 @@ mod tests {
             std::fs::write(&path, &text).unwrap();
             let options = QueryOptions { predicates: vec![], ..Default::default() };
             let open = || Query::open(&path, options.clone()).unwrap();
+            let mut copied = Vec::new();
             let mut rows = Vec::new();
             let mut q = open();
             let read = loop {
                 match q.advance() {
-                    Ok(true) => rows.push(q.row().to_owned_row().unwrap()),
+                    Ok(true) => {
+                        rows.push(q.row().to_owned_row().unwrap());
+                        write_record(&mut copied, q.row()).unwrap();
+                    }
                     end => break end.map(|_| rows.len()),
                 }
             };
-            assert_eq!(read, if round % 5 == 4 { Err(Error::UnterminatedQuote) } else { Ok(rows.len()) });
+            assert_eq!(read, if is_broken { Err(Error::UnsupportedLineEnding) } else if round % 5 == 4 { Err(Error::UnterminatedQuote) } else { Ok(rows.len()) });
             assert_eq!(open().count(), read);
             let groups = |g: Result<Groups>| g.map(|g| format!("{:?}", g.into_entries()));
             let want = groups(crate::group_by(&mut open(), 0, 1));
@@ -1598,6 +1623,12 @@ mod tests {
                 });
                 assert_eq!(end.map(|()| rows.len()), read, "{text:?} {threads} {block}");
                 assert_eq!(String::from_utf8_lossy(&written), rows.iter().map(|r| format!("{r:?}\n")).collect::<String>(), "{text:?} {threads} {block}");
+                let mut written = Vec::new();
+                let end = table.write_blocks(threads, block, |piece, out| table.copy_piece(piece, out), |bytes| {
+                    written.extend_from_slice(bytes);
+                    true
+                });
+                assert_eq!((end.map(|()| rows.len()), String::from_utf8_lossy(&written)), (read, String::from_utf8_lossy(&copied)), "{text:?} {threads} {block}");
                 // `read_all`, whatever the size of the file.
                 let mut pieces = table.pieces(threads * 3).unwrap();
                 let mut n = Ok(0);

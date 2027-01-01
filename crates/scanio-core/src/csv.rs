@@ -4,12 +4,12 @@
 //! if its first byte is a quote. What stands between the closing quote and the
 //! next delimiter is part of the field as it is: `"a"b` is `ab`.
 
-use memchr::{memchr, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 
 use crate::error::{Error, Result};
 use crate::limits::InputLimits;
 use crate::memory::{push, reserve};
-use crate::quoting::Quoting;
+use crate::quoting::{has_lone_cr, Quoting};
 use crate::row::{Row, Span};
 
 /// Reusable buffers for one record's fields.
@@ -30,9 +30,16 @@ impl Fields {
     }
 
     /// Splits `line`. With `stop`, fields after that column are left out. They
-    /// are still an error if they are broken or if there are too many of them.
+    /// are still an error if they are broken or if there are too many of them. A CR
+    /// outside quotes is one too: `line` is without its line ending.
     #[inline]
     pub(crate) fn split(&mut self, line: &[u8], delimiter: u8, limits: &InputLimits, stop: Option<usize>) -> Result<()> {
+        self.split_line(line, memchr(b'\r', line).is_some(), delimiter, limits, stop)
+    }
+
+    /// [`Fields::split`], if it is known whether there may be a CR in `line`.
+    #[inline]
+    pub(crate) fn split_line(&mut self, line: &[u8], may_have_cr: bool, delimiter: u8, limits: &InputLimits, stop: Option<usize>) -> Result<()> {
         self.spans.clear();
         self.unescaped.clear();
         let wanted = stop.map_or(usize::MAX, |s| s.saturating_add(1));
@@ -43,7 +50,8 @@ impl Fields {
             }
             Ok(count < wanted || !may_stop)
         })?;
-        self.check_rest(line, delimiter)
+        self.check_rest(line, delimiter)?;
+        if may_have_cr && has_lone_cr(line, delimiter) { Err(Error::UnsupportedLineEnding) } else { Ok(()) }
     }
 
     /// Adds the fields that [`Fields::split`] left out.
@@ -386,8 +394,8 @@ impl<'a> Copier<'a> {
     /// Fails if [`Fields::split`] does.
     #[inline]
     pub(crate) fn copy(&mut self, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        // A bare CR is quoted in the output, and another delimiter is replaced.
-        let special = memchr::memchr2(b'"', b'\r', line);
+        // A CR is an error outside quotes, and another delimiter is replaced.
+        let special = memchr2(b'"', b'\r', line);
         if self.delimiter == b',' {
             match special {
                 None if self.columns.is_none() => {

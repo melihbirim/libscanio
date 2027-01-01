@@ -222,11 +222,19 @@ fn an_empty_json_array_has_no_rows() {
 
 #[test]
 fn lines_that_end_with_a_carriage_return_alone() {
-    for text in ["a,b\r1,2\r", "a\r1", "\"a\rx\",b\r1,2", "a\r1\r2\n"] {
+    for text in ["a,b\r1,2\r", "a\r1", "\"a\rx\",b\r1,2", "a\r1\r2\n", "a\r\r\n1\r\n", "a,b\n1,2\r3,4\n", "a\n\r1\n", "a\n1\r\r\n", "a\n1\r\r", "a,b\n1,\"x\"\r2,y\n"] {
         everywhere(".csv", text, "", Err(Error::UnsupportedLineEnding));
     }
-    everywhere(".csv", "\"a\rx\",b\r\n1,2\r\n", "", Ok(1));
-    everywhere(".csv", "a\r\r\n1\r\r\n", "", Ok(1));
+    for text in ["\"a\rx\",b\r\n1,2\r\n", "a\n1\r", "a,b\n1,\"x\ry\"\n", "a,b\n1,\"x\r\r\n\ry\"\r\n", "5\" a,\"b\rc\"\n1,2\n"] {
+        everywhere(".csv", text, "", Ok(1));
+    }
+    // In each place of a file that several threads read, also where it is cut.
+    let many = "1,\"x\ry\"\r\n2,z\n".repeat(30_000);
+    everywhere(".csv", &format!("a,b\n{many}"), "", Ok(60_000));
+    for at in [0, 15_000, 29_999] {
+        let (before, after) = many.split_at(at * 13);
+        everywhere(".csv", &format!("a,b\n{before}3,q\r4,r\n{after}"), "", Err(Error::UnsupportedLineEnding));
+    }
 }
 
 #[cfg(unix)]

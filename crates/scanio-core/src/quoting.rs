@@ -98,6 +98,13 @@ impl Quoting {
     ///
     /// Counts all line breaks, which is fast, and takes away those inside quotes.
     pub(crate) fn count_ends(&mut self, data: &[u8]) -> (usize, usize) {
+        self.count_ends_with(data, |_| ())
+    }
+
+    /// `look` gets the range of each piece before that is read, so that what it does
+    /// with the same bytes is fast.
+    #[inline]
+    fn count_ends_with(&mut self, data: &[u8], mut look: impl FnMut(std::ops::Range<usize>)) -> (usize, usize) {
         const PIECE: usize = 64 * BLOCK;
         let mut n = 0;
         // The last piece with an end, and the state before it.
@@ -105,6 +112,7 @@ impl Quoting {
         // For how many pieces it is not worth to look whether there are few quotes.
         let mut many_quotes = 0;
         for (i, piece) in data.chunks(PIECE).enumerate() {
+            look(i * PIECE..i * PIECE + piece.len());
             let before = *self;
             let few = if many_quotes == 0 { self.few_quotes(piece) } else { None };
             let inside = few.unwrap_or_else(|| {
@@ -222,6 +230,32 @@ impl Quoting {
     }
 }
 
+/// Whether there is a carriage return outside quotes in `record`, which is without its
+/// line ending. Some programs end a row there.
+#[cold]
+pub(crate) fn has_lone_cr(record: &[u8], delimiter: u8) -> bool {
+    let mut quoting = Quoting::new(delimiter);
+    let mut from = 0;
+    delimiter != b'\r'
+        && memchr::memchr_iter(b'\r', record).any(|i| {
+            quoting.count_ends(&record[from..i]);
+            from = i;
+            !quoting.is_open()
+        })
+}
+
+/// Whether there is a carriage return in `data[piece]` that no line break follows, also
+/// in quotes. Nothing says what follows the last byte of `data`.
+#[inline]
+fn has_cr_without_lf(data: &[u8], piece: std::ops::Range<usize>) -> bool {
+    let Some(first) = memchr(b'\r', &data[piece.clone()]) else { return false };
+    let bytes = &data[piece.start + first..piece.end];
+    let next = &data[piece.start + first + 1..data.len().min(piece.end + 1)];
+    // Where every line ends with both, a search for each of them takes longer.
+    let found = bytes.iter().zip(next).fold(false, |found, (&a, &b)| found | ((a == b'\r') & (b != b'\n')));
+    found || (piece.end == data.len() && data.last() == Some(&b'\r'))
+}
+
 /// Counts CSV records over a run of chunks. A last one without a newline counts.
 pub(crate) struct RecordCount {
     quoting: Quoting,
@@ -229,44 +263,112 @@ pub(crate) struct RecordCount {
     /// How much there is of the last record, and how many line breaks are in it.
     length: usize,
     breaks: usize,
-    too_long: bool,
+    /// The input so far ends with a carriage return outside quotes.
+    ends_with_cr: bool,
+    /// The last record has one that no line break follows.
+    lone_cr: bool,
+    /// Of the first record that has one.
+    error: Option<Error>,
 }
 
 impl RecordCount {
     /// The first chunk starts with a record.
     pub(crate) fn new(delimiter: u8) -> RecordCount {
-        RecordCount { quoting: Quoting::new(delimiter), records: 0, length: 0, breaks: 0, too_long: false }
+        let quoting = Quoting::new(delimiter);
+        RecordCount { quoting, records: 0, length: 0, breaks: 0, ends_with_cr: false, lone_cr: false, error: None }
     }
 
-    pub(crate) fn add(&mut self, mut data: &[u8]) {
-        if self.length + data.len() > MAX_MULTILINE {
-            // One of the records may be too long.
-            while let Some(end) = self.quoting.find_end(data) {
-                self.go_on(&data[..end]);
-                self.records += 1;
-                (self.length, self.breaks) = (0, 0);
-                data = &data[end + 1..];
+    pub(crate) fn add(&mut self, data: &[u8]) {
+        let mut look_closely = self.ends_with_cr || self.length + data.len() > MAX_MULTILINE;
+        let before = self.quoting;
+        if !look_closely {
+            let (n, last) = self.quoting.count_ends_with(data, |piece| look_closely |= has_cr_without_lf(data, piece));
+            if !look_closely {
+                if n > 0 {
+                    self.end_record(n);
+                }
+                return self.go_on(&data[last..]);
             }
+            self.quoting = before;
+        }
+        self.add_closely(data);
+    }
+
+    #[cold]
+    fn add_closely(&mut self, mut data: &[u8]) {
+        let lone_cr = self.find_lone_cr(data);
+        if self.length + data.len() > MAX_MULTILINE || lone_cr.is_some() {
+            // One of the records may be too long.
+            let mut pos = 0;
+            while let Some(end) = self.quoting.find_end(data) {
+                self.lone_cr |= lone_cr.is_some_and(|at| (pos..pos + end).contains(&at));
+                self.go_on(&data[..end]);
+                self.end_record(1);
+                data = &data[end + 1..];
+                pos += end + 1;
+            }
+            self.lone_cr |= lone_cr.is_some_and(|at| at >= pos);
         } else {
             let (n, last) = self.quoting.count_ends(data);
             if n > 0 {
-                self.records += n;
-                (self.length, self.breaks) = (0, 0);
+                self.end_record(n);
                 data = &data[last..];
             }
         }
         self.go_on(data);
     }
 
+    fn end_record(&mut self, n: usize) {
+        if self.lone_cr {
+            self.error.get_or_insert(Error::UnsupportedLineEnding);
+        }
+        self.records += n;
+        (self.length, self.breaks, self.lone_cr) = (0, 0, false);
+    }
+
+    /// Where the first carriage return outside quotes is that no line break follows.
+    /// 0 if it was the last byte before `data`.
+    #[inline]
+    fn find_lone_cr(&mut self, data: &[u8]) -> Option<usize> {
+        let mut quoting = self.quoting;
+        let mut from = 0;
+        if data.is_empty() {
+            return None;
+        }
+        if std::mem::take(&mut self.ends_with_cr) && data[0] != b'\n' {
+            return Some(0);
+        }
+        for i in memchr::memchr_iter(b'\r', data) {
+            let next = data.get(i + 1);
+            if next == Some(&b'\n') || quoting.delimiter == b'\r' {
+                continue;
+            }
+            quoting.count_ends(&data[from..i]);
+            from = i;
+            if !quoting.is_open() {
+                if next.is_some() {
+                    return Some(i);
+                }
+                self.ends_with_cr = true;
+            }
+        }
+        None
+    }
+
     fn go_on(&mut self, data: &[u8]) {
         self.length += data.len();
         self.breaks += memchr::memchr_iter(b'\n', data).count();
-        self.too_long |= self.breaks > 0 && self.length > MAX_MULTILINE;
+        if self.breaks > 0 && self.length > MAX_MULTILINE {
+            self.error.get_or_insert(Error::UnterminatedQuote);
+        }
     }
 
     pub(crate) fn total(&self) -> Result<usize> {
-        if self.too_long || self.quoting.is_open() {
-            return Err(Error::UnterminatedQuote);
+        match self.error {
+            Some(e) => return Err(e),
+            None if self.quoting.is_open() => return Err(Error::UnterminatedQuote),
+            None if self.lone_cr => return Err(Error::UnsupportedLineEnding),
+            None => {}
         }
         Ok(self.records + (self.length > 0) as usize)
     }
@@ -301,13 +403,49 @@ mod tests {
             loop {
                 let want = Quoting::new(b',').find_end(&text[start..]).map(|n| start + n);
                 // The first line break up to which all fields end.
-                let complete = |&end: &usize| Fields::default().split(&text[start..end], b',', &InputLimits::UNLIMITED, None).is_ok();
+                let complete = |&end: &usize| Fields::default().split(&text[start..end], b',', &InputLimits::UNLIMITED, None) != Err(Error::UnterminatedQuote);
                 let got = memchr::memchr_iter(b'\n', &text[start..]).map(|n| start + n).find(complete);
                 assert_eq!(got, want, "{:?}", String::from_utf8_lossy(&text[start..]));
                 let Some(end) = want else { break };
                 start = end + 1;
             }
         }
+    }
+
+    /// What [`RecordCount`] finds is what splitting one record after the other does,
+    /// wherever the input is cut.
+    #[test]
+    fn counting_finds_the_errors_of_splitting() {
+        let mut found = [0; 3];
+        for (i, text) in texts().enumerate() {
+            let mut want = Ok(0);
+            let mut rest = &text[..];
+            while let (Ok(n), false) = (want, rest.is_empty()) {
+                let end = Quoting::new(b',').find_end(rest).unwrap_or(rest.len());
+                let line = &rest[..end];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                want = Fields::default().split(line, b',', &InputLimits::UNLIMITED, Some(i % 3)).map(|()| n + 1);
+                // One byte after the other, as the rule says it.
+                let mut quoting = Quoting::new(b',');
+                let mut lone = false;
+                for &byte in line {
+                    lone |= byte == b'\r' && !quoting.is_open();
+                    quoting.next(byte);
+                }
+                assert_eq!(want == Err(Error::UnsupportedLineEnding), lone && !quoting.is_open(), "{:?}", String::from_utf8_lossy(line));
+                rest = rest.get(end + 1..).unwrap_or_default();
+            }
+            found[match want { Ok(_) => 0, Err(Error::UnsupportedLineEnding) => 1, _ => 2 }] += 1;
+            for size in [1, 2, 7, 64, 100, 1000] {
+                let mut count = RecordCount::new(b',');
+                text.chunks(size).for_each(|chunk| {
+                    count.add(chunk);
+                    count.add(b"");
+                });
+                assert_eq!(count.total(), want, "{size} {:?}", String::from_utf8_lossy(&text));
+            }
+        }
+        assert!(found.iter().all(|&n| n > 1000), "{found:?}");
     }
 
     /// Texts of the bytes that matter, in every order that is likely to be wrong.
@@ -319,7 +457,13 @@ mod tests {
                 (seed >> 33) % n
             };
             let quotes = [0, 1, 3, 9][i % 4];
-            (0..next(300)).map(|_| if next(10) < quotes { b'"' } else { b"\n,,ab\r;\n"[next(8) as usize] }).collect()
+            let bytes: Vec<u8> = (0..next(300)).map(|_| if next(10) < quotes { b'"' } else { b"\n,,ab\r;\n"[next(8) as usize] }).collect();
+            // In half of them most carriage returns are before a line break, or there are none.
+            match i / 4 % 4 {
+                0 => bytes.iter().flat_map(|b| if *b == b'\r' { &b"\r\n"[..] } else { std::slice::from_ref(b) }).copied().collect(),
+                1 => bytes.into_iter().filter(|b| *b != b'\r').collect(),
+                _ => bytes,
+            }
         })
     }
 

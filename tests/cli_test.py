@@ -436,6 +436,22 @@ def untidy_checks(d):
           ({"text_after_quote": 2}, [(1, 1, "xtail"), (3, 1, 'p"qr')]))
     check("rows without text after a quote", both("tail", tail, "--validate", schema, "--valid")[1], "a,b\n2,y\n")
 
+    # A CR alone ends a row in other programs. In quotes it is part of the value.
+    many = b'1,"x\ry"\r\n2,z\n' * 200_000
+    second = d / "second.csv"
+    second.write_bytes(b"a,b\n1,x\n")
+    for name, rows in [("first", b"1,x\r2,y\n" + many), ("middle", many + b"1,x\r2,y\n" + many), ("last", many + b"1,x\r2,y"), ("few", b"1,x\r2,y\r\n")]:
+        for args in [[], ["--count"], ["--columns", "a"], ["--where", "a = 1"], ["--where", "a = 1", "--count"], ["--format", "ndjson"],
+                     ["--group-by", "a", "--agg", "b"], ["--validate", schema], ["--validate", schema, "--valid"]]:
+            (d / "untidy.csv").write_bytes(b"a,b\n" + rows)
+            for code, _, err in [run(d / "untidy.csv", *args), run("-", *args, stdin=b"a,b\n" + rows)]:
+                check(f"a CR alone, {name} {args}", (code, err[:8], err.split(": ")[-1]), (1, "scanio: ", "UnsupportedLineEnding\n"))
+        for args in [["stats", d / "untidy.csv"], ["freq", d / "untidy.csv", "b"], ["top", d / "untidy.csv", "a"], [second, d / "untidy.csv"], [second, d / "untidy.csv", "--count"]]:
+            code, _, err = run(*args)
+            check(f"a CR alone, {name} {args}", (code, err[:8], err.split(": ")[-1]), (1, "scanio: ", "UnsupportedLineEnding\n"))
+    check("a CR in quotes", both("quoted", b"a,b\n" + many, "--count"), (0, "400000\n", ""))
+    check("a CR in quotes is kept", both("quoted", b'a,b\n1,"x\ry"\r\n2,z\r'), (0, 'a,b\n1,"x\ry"\n2,z\n', ""))
+
     for rows in [b"1,x\n\n2,y\n", b"1,x\n\n2,y\n" + b"3,z\n" * 1_000_000]:
         for start in [b"\n", b"\r\n", b"\n\r\n\n", b"\xef\xbb\xbf\n", b"\n" * 70_000, b"\r\n" * 40_000]:
             plain, blank = b"a,b\n" + rows, start + b"a,b\n" + rows
